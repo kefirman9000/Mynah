@@ -1,8 +1,17 @@
-"""Mynah engine: saving voices and turning text into speech (Chatterbox TTS)."""
+"""Mynah engine: voices, merging, pronunciations, subtitles and three speech engines.
 
+Engines:
+  Chatterbox        - original (styles change emotion)
+  Chatterbox Turbo  - faster, understands [laugh] [sigh] [gasp] ...
+  Qwen3-TTS         - runs in its own install (.venv-qwen) through qwen_worker.py
+"""
+
+import copy
 import json
 import re
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -31,6 +40,175 @@ AUDIO_TYPES = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac", ".wma", ".opus")
 TEMP_DIR = APP_DIR / "temp"
 TEMP_DIR.mkdir(exist_ok=True)
 TAG_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(.*)$")
+
+ENGINES = {
+    "Chatterbox": "The original. Styles like Expressive and Very dramatic work best here.",
+    "Chatterbox Turbo": "Faster, and understands sound tags like [laugh] [sigh] [gasp].",
+    "Qwen3-TTS": "Newest and most natural. Needs a one-time extra install (~3 GB).",
+}
+DEFAULT_ENGINE = "Chatterbox"
+SOUND_TAGS = ["laugh", "chuckle", "sigh", "gasp", "cough", "groan", "sniff", "shush", "clear throat"]
+SOUND_TAG_RE = re.compile(r"\[(?:%s)\]" % "|".join(re.escape(t) for t in SOUND_TAGS), re.IGNORECASE)
+TURBO_MIN_REF = 5.5  # Turbo refuses reference audio of 5 s or less
+
+QWEN_DIR = APP_DIR / ".venv-qwen"
+QWEN_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+PRON_FILE = APP_DIR / "pronunciations.json"
+SETTINGS_FILE = APP_DIR / "settings.json"
+
+
+def saved_engine():
+    """The engine picked last in the window (also used by the background voice server)."""
+    try:
+        name = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")).get("engine")
+    except (OSError, ValueError):
+        name = None
+    if name not in ENGINES or (name == "Qwen3-TTS" and not qwen_installed()):
+        return DEFAULT_ENGINE
+    return name
+
+
+def strip_sound_tags(text):
+    text = re.sub(r"\s{2,}", " ", SOUND_TAG_RE.sub(" ", text))
+    return re.sub(r"\s+([.,!?;:…])", r"\1", text).strip()
+
+
+# ---------------------------------------------------------------- pronunciations
+def load_pronunciations():
+    try:
+        data = json.loads(PRON_FILE.read_text(encoding="utf-8"))
+        return [d for d in data if d.get("word", "").strip() and d.get("say", "").strip()]
+    except (OSError, ValueError):
+        return []
+
+
+def save_pronunciations(items):
+    clean = [{"word": d["word"].strip(), "say": d["say"].strip()} for d in items
+             if d.get("word", "").strip() and d.get("say", "").strip()]
+    PRON_FILE.write_text(json.dumps(clean, indent=2, ensure_ascii=False), encoding="utf-8")
+    return clean
+
+
+def apply_pronunciations(text, items=None):
+    """Replace whole words (any capitalisation) with how they should be said."""
+    items = load_pronunciations() if items is None else items
+    for d in sorted(items, key=lambda d: len(d["word"]), reverse=True):
+        pattern = r"(?<![\w])" + re.escape(d["word"].strip()) + r"(?![\w])"
+        text = re.sub(pattern, lambda m, say=d["say"].strip(): say, text, flags=re.IGNORECASE)
+    return text
+
+
+# ---------------------------------------------------------------- subtitles
+def _srt_time(t):
+    ms = int(round(max(t, 0) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def caption_chunks(text, max_chars=84):
+    words, chunks, cur = text.split(), [], ""
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > max_chars:
+            chunks.append(cur)
+            cur = w
+        else:
+            cur = f"{cur} {w}".strip()
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def build_srt(timed_lines, speed=1.0):
+    """timed_lines: [(start_s, end_s, text)] in raw timing. Long lines become several captions."""
+    out, n = [], 0
+    speed = speed or 1.0
+    for start, end, text in timed_lines:
+        text = strip_sound_tags(text)
+        chunks = caption_chunks(text)
+        if not chunks:
+            continue
+        total = sum(len(c) for c in chunks)
+        t = start
+        for c in chunks:
+            dur = (end - start) * len(c) / total
+            n += 1
+            # wrap to two lines of ~42 characters
+            if len(c) > 42:
+                cut = c.rfind(" ", 0, len(c) // 2 + 10)
+                if cut > 0:
+                    c = c[:cut] + "\n" + c[cut + 1:]
+            out.append(f"{n}\n{_srt_time(t / speed)} --> {_srt_time((t + dur) / speed)}\n{c}\n")
+            t += dur
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- Qwen helper process
+def qwen_python():
+    sub = "Scripts/python.exe" if sys.platform.startswith("win") else "bin/python"
+    return QWEN_DIR / sub
+
+
+def qwen_installed():
+    return qwen_python().exists()
+
+
+class QwenWorker:
+    """Talks to qwen_worker.py (running in .venv-qwen) with one JSON line per request."""
+
+    def __init__(self, device):
+        self.device = device
+        self.proc = None
+
+    def start(self):
+        log = open(APP_DIR / "qwen-log.txt", "w", encoding="utf-8")  # noqa: SIM115
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+        self.proc = subprocess.Popen(
+            [str(qwen_python()), "-u", str(APP_DIR / "qwen_worker.py"), QWEN_MODEL, self.device],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
+            bufsize=1, cwd=str(APP_DIR), creationflags=flags)
+        msg = self._read()
+        if not msg.get("ok"):
+            self.close()
+            raise RuntimeError(f"Qwen3-TTS couldn't start: {msg.get('error', '?')}\n\nDetails: qwen-log.txt")
+
+    def _read(self):
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("Qwen3-TTS stopped unexpectedly. Details are in qwen-log.txt.")
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    continue
+
+    def generate(self, text, ref, ref_text, temperature, out_path):
+        import soundfile as sf
+
+        req = {"cmd": "gen", "text": text, "ref": str(ref), "ref_text": ref_text or "",
+               "temperature": temperature, "language": "Auto", "out": str(out_path)}
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        msg = self._read()
+        if not msg.get("ok"):
+            raise RuntimeError(f"Qwen3-TTS: {msg.get('error', 'unknown error')}")
+        audio, sr = sf.read(msg["out"], dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        return audio.astype(np.float32), int(sr)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+        self.proc = None
 
 
 def write_audio(path, data, sr):
@@ -68,74 +246,109 @@ def convert_audio(src, dest):
 
 class Engine:
     def __init__(self):
-        self.model = None
+        self.model = None          # Chatterbox / Turbo model
+        self.qwen = None           # QwenWorker
+        self.engine_name = None    # engine currently loaded
+        self.wanted = None         # engine to load when needed (None = the one picked last)
         self.device = None
-        self._conds = {}   # (voice, exaggeration) -> prepared conditionals
+        self.prefer = None         # None (best available) or "cpu" / "cuda"
+        self._conds = {}           # (engine, voice, exaggeration, *merged voices) -> prepared conditionals
         self.lock = threading.RLock()  # the window and the voice server take turns on the model
-        self.prefer = None                 # None (best available) or "cpu"
 
     # ------------------------------------------------------------ model
-    def load(self, prefer=None):
-        """Load the voice model. prefer="cpu" keeps it off the graphics card."""
-        import torch
-        from chatterbox.tts import ChatterboxTTS
-
-        prefer = prefer or self.prefer
-        device = "cpu"
-        if prefer != "cpu" and torch.cuda.is_available():
-            try:
-                torch.zeros(1, device="cuda").add_(1)
-                device = "cuda"
-            except Exception:  # noqa: BLE001
-                device = "cpu"
-        try:
-            self.model = ChatterboxTTS.from_pretrained(device=device)
-        except Exception as e:  # noqa: BLE001  - not enough graphics memory: fall back to the processor
-            if device != "cuda" or "out of memory" not in str(e).lower():
-                raise
-            torch.cuda.empty_cache()
-            device = "cpu"
-            self.model = ChatterboxTTS.from_pretrained(device=device)
-        self.device = device
-        self._conds = {}
-        return device
+    @property
+    def ready(self):
+        return self.model is not None or self.qwen is not None
 
     @property
     def sr(self):
-        """Sample rate of the voice model (Chatterbox makes 24 kHz audio)."""
+        """Sample rate of the audio Mynah makes (all engines are brought to this rate)."""
         m = self.model
         return int(getattr(m, "sr", 24000)) if m is not None else 24000
 
-    def ensure_loaded(self):
-        with self.lock:
-            if self.model is None:
-                self.load()
-        return self.device
+    def _pick_device(self, prefer=None):
+        import torch
+
+        prefer = prefer or self.prefer
+        if prefer != "cpu" and torch.cuda.is_available():
+            try:
+                torch.zeros(1, device="cuda").add_(1)
+                return "cuda"
+            except Exception:  # noqa: BLE001
+                pass
+        return "cpu"
 
     def unload(self):
         """Free the voice model's memory (it loads again the next time it's needed)."""
         with self.lock:
-            if self.model is None:
-                return
             self.model = None
+            if self.qwen:
+                self.qwen.close()
+                self.qwen = None
             self._conds = {}
-            import gc
-
-            gc.collect()
+            self.engine_name = None
             try:
-                import torch
+                import gc
 
+                import torch
+                gc.collect()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
             except Exception:  # noqa: BLE001
                 pass
+
+    def _load_model(self, name, device):
+        if name == "Qwen3-TTS":
+            worker = QwenWorker(device)
+            worker.start()
+            self.qwen = worker
+        elif name == "Chatterbox Turbo":
+            from chatterbox.tts_turbo import ChatterboxTurboTTS
+            self.model = ChatterboxTurboTTS.from_pretrained(device=device)
+        else:
+            from chatterbox.tts import ChatterboxTTS
+            self.model = ChatterboxTTS.from_pretrained(device=device)
+
+    def load(self, name=None, prefer=None):
+        """Load one engine (unloading the previous one to free the graphics card).
+
+        name: "Chatterbox", "Chatterbox Turbo" or "Qwen3-TTS" (None = the one picked last).
+        prefer="cpu" keeps it off the graphics card.
+        """
+        name = name or self.wanted or saved_engine()
+        if name not in ENGINES:
+            name = DEFAULT_ENGINE
+        if name == "Qwen3-TTS" and not qwen_installed():
+            raise RuntimeError("Qwen3-TTS isn't installed yet. Double-click install-qwen.bat (one time, ~3 GB), "
+                               "then pick it again.")
+        with self.lock:
+            self.unload()
+            device = self._pick_device(prefer)
+            try:
+                self._load_model(name, device)
+            except Exception as e:  # noqa: BLE001  - not enough graphics memory: fall back to the processor
+                if device != "cuda" or "out of memory" not in str(e).lower():
+                    raise
+                self.unload()
+                device = "cpu"
+                self._load_model(name, device)
+            self.engine_name = name
+            self.wanted = name
+            self.device = device
+            return device
+
+    def ensure_loaded(self):
+        with self.lock:
+            if not self.ready:
+                self.load()
+        return self.device
 
     def set_preference(self, prefer):
         """'cuda', 'cpu' or 'auto'. Takes effect the next time the model loads."""
         prefer = prefer if prefer in ("cuda", "cpu") else None
         if prefer != self.prefer:
             self.prefer = prefer
-            if self.model is not None and prefer and prefer != self.device:
+            if self.ready and prefer and prefer != self.device:
                 self.unload()
 
     def warm(self, voice, style="Normal"):
@@ -143,7 +356,8 @@ class Engine:
         exag = STYLES.get(style, STYLES["Normal"])[0]
         with self.lock:
             self.ensure_loaded()
-            self._use_voice(voice, exag)
+            if self.model is not None:
+                self._use_voice(voice, exag)
 
     # ------------------------------------------------------------ voices
     @staticmethod
@@ -159,7 +373,7 @@ class Engine:
     def reference_path(name):
         return VOICES_DIR / name / "reference.wav"
 
-    def create_voice(self, name, paths, clean=True, progress=None):
+    def create_voice(self, name, paths, clean=True, progress=None, extra_info=None):
         """Load clips, pick the best part of long audio, clean noise, save.
 
         Returns (name, seconds, notes).
@@ -211,7 +425,7 @@ class Engine:
         secs = len(ref) / REF_SR
         (vdir / "info.json").write_text(json.dumps(
             {"name": name, "files": len(paths), "seconds": round(secs, 1), "cleaned": bool(clean),
-             "notes": notes, "created": time.strftime("%Y-%m-%d %H:%M")}, indent=2))
+             "notes": notes, "created": time.strftime("%Y-%m-%d %H:%M"), **(extra_info or {})}, indent=2))
         self._forget(name)
         return name, secs, notes
 
@@ -219,15 +433,136 @@ class Engine:
         shutil.rmtree(VOICES_DIR / name, ignore_errors=True)
         self._forget(name)
 
+    def used_by(self, name):
+        """Merged voices that are built from this voice."""
+        return [v for v in self.list_voices() if any(p["voice"] == name for p in (self.merge_parts(v) or []))]
+
     def _forget(self, name):
-        for k in [k for k in self._conds if k[0] == name]:
+        for k in [k for k in self._conds if name in (k[1], *k[3:])]:
             del self._conds[k]
+        for v in self.used_by(name):
+            for k in [k for k in self._conds if k[1] == v]:
+                del self._conds[k]
+
+    # ---- info / transcript
+    @staticmethod
+    def voice_info(name):
+        try:
+            return json.loads((VOICES_DIR / name / "info.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def set_transcript(self, name, text):
+        info = self.voice_info(name)
+        info["transcript"] = (text or "").strip()
+        (VOICES_DIR / name / "info.json").write_text(json.dumps(info, indent=2), encoding="utf-8")
+
+    def transcript(self, name):
+        return self.voice_info(name).get("transcript", "")
+
+    # ---- merged voices
+    @staticmethod
+    def merge_parts(name):
+        try:
+            parts = json.loads((VOICES_DIR / name / "merge.json").read_text(encoding="utf-8"))["parts"]
+            return [p for p in parts if float(p.get("weight", 0)) > 0]
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def is_merged(self, name):
+        return self.merge_parts(name) is not None
+
+    @staticmethod
+    def _normalize_parts(parts):
+        parts = [{"voice": p["voice"], "weight": float(p["weight"])} for p in parts if float(p["weight"]) > 0]
+        total = sum(p["weight"] for p in parts)
+        if len(parts) < 2 or total <= 0:
+            raise ValueError("Pick at least two voices (with their sliders above zero) to merge.")
+        for p in parts:
+            p["weight"] = round(p["weight"] / total, 4)
+        return sorted(parts, key=lambda p: p["weight"], reverse=True)
+
+    def save_merged_voice(self, name, parts):
+        name = self.clean_name(name)
+        if not name:
+            raise ValueError("Please type a name for the merged voice.")
+        parts = self._normalize_parts(parts)
+        for p in parts:
+            if self.is_merged(p["voice"]):
+                raise ValueError(f"“{p['voice']}” is already a merged voice — merge the original voices instead.")
+            if not self.reference_path(p["voice"]).exists():
+                raise ValueError(f"Voice “{p['voice']}” is missing.")
+        if name in [p["voice"] for p in parts]:
+            raise ValueError("Give the merged voice a new name (not one of the voices being merged).")
+        vdir = VOICES_DIR / name
+        if vdir.exists():
+            shutil.rmtree(vdir)
+        vdir.mkdir(parents=True)
+        # the strongest voice's audio is used for "Hear it" and by Qwen3-TTS
+        shutil.copy(self.reference_path(parts[0]["voice"]), vdir / "reference.wav")
+        (vdir / "merge.json").write_text(json.dumps({"parts": parts}, indent=2), encoding="utf-8")
+        mix = " + ".join(f"{round(p['weight'] * 100)}% {p['voice']}" for p in parts)
+        (vdir / "info.json").write_text(json.dumps(
+            {"name": name, "merged": True, "mix": mix, "created": time.strftime("%Y-%m-%d %H:%M")}, indent=2))
+        self._forget(name)
+        return name, mix
+
+    # ---- preparing voices for Chatterbox / Turbo
+    def _ref_for_model(self, voice):
+        """Reference file for the current engine (Turbo needs > 5 s, so short clips are looped)."""
+        ref = self.reference_path(voice)
+        if self.engine_name != "Chatterbox Turbo":
+            return ref
+        import soundfile as sf
+        info = sf.info(str(ref))
+        if info.duration > TURBO_MIN_REF:
+            return ref
+        y, sr = sf.read(str(ref), dtype="float32")
+        gap = np.zeros(int(0.3 * sr), dtype=np.float32)
+        reps = int(np.ceil(TURBO_MIN_REF / max(info.duration, 0.5))) + 1
+        looped = np.concatenate([np.concatenate([y, gap])] * reps)
+        out = TEMP_DIR / f"turbo_ref_{re.sub(r'[^\w]+', '_', voice)}.wav"
+        sf.write(out, looped, sr)
+        return out
+
+    def _prepare(self, voice, exag):
+        ref = str(self._ref_for_model(voice))
+        if self.engine_name == "Chatterbox Turbo":
+            self.model.prepare_conditionals(ref)
+        else:
+            self.model.prepare_conditionals(ref, exaggeration=exag)
+        return self.model.conds
+
+    @staticmethod
+    def _blend(tensors_weights):
+        """Weighted average of speaker fingerprints, keeping their usual size."""
+        import torch
+
+        ref = tensors_weights[0][0]
+        arrays = [(t.detach().float().cpu().numpy(), float(w)) for t, w in tensors_weights]
+        acc = sum(a * w for a, w in arrays)
+        target = np.mean([np.linalg.norm(a, axis=-1, keepdims=True) for a, _ in arrays], axis=0)
+        acc = acc / np.maximum(np.linalg.norm(acc, axis=-1, keepdims=True), 1e-8) * target
+        return torch.from_numpy(acc.astype(np.float32)).to(dtype=ref.dtype, device=ref.device)
+
+    def _merged_conds(self, parts, exag):
+        parts = self._normalize_parts(parts)
+        prepared = [(p["weight"], self._prepare(p["voice"], exag)) for p in parts]
+        main = prepared[0][1]  # strongest voice: keeps its speaking sample (rhythm, texture)
+        t3 = copy.copy(main.t3)
+        t3.speaker_emb = self._blend([(c.t3.speaker_emb, w) for w, c in prepared])
+        gen = dict(main.gen)
+        if all("embedding" in c.gen for _, c in prepared):
+            gen["embedding"] = self._blend([(c.gen["embedding"], w) for w, c in prepared])
+        return type(main)(t3, gen)
 
     def _use_voice(self, voice, exag):
-        key = (voice, exag)
+        exag_key = exag if self.engine_name == "Chatterbox" else 0
+        parts = self.merge_parts(voice)
+        members = tuple(p["voice"] for p in parts) if parts else ()
+        key = (self.engine_name, voice, exag_key, *members)
         if key not in self._conds:
-            self.model.prepare_conditionals(str(self.reference_path(voice)), exaggeration=exag)
-            self._conds[key] = self.model.conds
+            self._conds[key] = self._merged_conds(parts, exag) if parts else self._prepare(voice, exag)
         self.model.conds = self._conds[key]
 
     # ------------------------------------------------------------ text
@@ -268,7 +603,7 @@ class Engine:
         segments, unknown, current = [], [], default_voice
         for line in (text or "").splitlines():
             m = TAG_RE.match(line)
-            if m:
+            if m and not (m.group(1).strip().lower() in SOUND_TAGS and m.group(1).strip().lower() not in voices):
                 tag = m.group(1).strip()
                 current = voices.get(tag.lower())
                 if current is None:
@@ -288,15 +623,44 @@ class Engine:
         return segments
 
     # ------------------------------------------------------------ speech
-    def _generate(self, voice, text, style):
+    def _generate(self, voice, text, style, pron=None):
+        """Make one line of speech. Returns mono float32 audio at self.sr (used by the voice server too)."""
+        with self.lock:
+            self.ensure_loaded()
+            audio, sr = self._generate_raw(voice, text, style, pron)
+            return self._to_sr(audio, sr, self.sr)
+
+    def _generate_raw(self, voice, text, style, pron=None):
+        exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
+        text = apply_pronunciations(text, pron)
+        if self.engine_name == "Qwen3-TTS":
+            spoken = strip_sound_tags(text)
+            if not spoken:
+                return np.zeros(int(self.sr * 0.4), dtype=np.float32), self.sr
+            parts = self.merge_parts(voice)
+            base = parts[0]["voice"] if parts else voice  # Qwen can't merge: uses the strongest voice
+            out = TEMP_DIR / "qwen_line.wav"
+            return self.qwen.generate(spoken, self.reference_path(base), self.transcript(base), temp, out)
+
         import torch
 
-        exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
-        with self.lock, torch.inference_mode():
-            self.ensure_loaded()
-            self._use_voice(voice, exag)
-            wav = self.model.generate(text, exaggeration=exag, cfg_weight=cfg, temperature=temp)
-        return wav.squeeze(0).detach().cpu().numpy().astype(np.float32)
+        self._use_voice(voice, exag)
+        with torch.inference_mode():
+            if self.engine_name == "Chatterbox Turbo":
+                wav = self.model.generate(text, temperature=temp)
+            else:
+                spoken = strip_sound_tags(text)
+                if not spoken:
+                    return np.zeros(int(self.model.sr * 0.4), dtype=np.float32), self.model.sr
+                wav = self.model.generate(spoken, exaggeration=exag, cfg_weight=cfg, temperature=temp)
+        return wav.squeeze(0).detach().cpu().numpy().astype(np.float32), self.model.sr
+
+    @staticmethod
+    def _to_sr(audio, sr, target):
+        if sr == target:
+            return audio
+        import librosa
+        return librosa.resample(audio, orig_sr=sr, target_sr=target).astype(np.float32)
 
     def make_take(self, voice, text, style="Normal", on_progress=None, should_stop=None):
         """Generate every line. Returns a Take (dict) or None if stopped."""
@@ -305,21 +669,26 @@ class Engine:
         for v, _ in segments:
             if not v or not self.reference_path(v).exists():
                 raise ValueError(f"Voice '{v}' is missing. Pick or make a voice first.")
+            for p in self.merge_parts(v) or []:
+                if not self.reference_path(p["voice"]).exists():
+                    raise ValueError(f"The merged voice “{v}” uses “{p['voice']}”, which was deleted.")
         jobs = [{"voice": v, "text": c} for v, seg in segments for c in self.split_text(seg)]
         if not jobs:
             raise ValueError("Type something for the voice to say.")
+        pron = load_pronunciations()
         for i, job in enumerate(jobs):
             if should_stop and should_stop():
                 return None
             if on_progress:
                 on_progress(i, len(jobs), job["voice"])
-            job["audio"] = self._generate(job["voice"], job["text"], style)
+            job["audio"] = self._generate(job["voice"], job["text"], style, pron)
+        sr = self.sr
         if on_progress:
             on_progress(len(jobs), len(jobs), None)
         speakers = list(dict.fromkeys(j["voice"] for j in jobs))
         who = speakers[0] if len(speakers) == 1 else "+".join(speakers)[:40]
-        slug = re.sub(r"[^\w]+", "_", jobs[0]["text"][:30]).strip("_") or "speech"
-        return {"lines": jobs, "style": style, "sr": self.sr,
+        slug = re.sub(r"[^\w]+", "_", strip_sound_tags(jobs[0]["text"])[:30]).strip("_") or "speech"
+        return {"lines": jobs, "style": style, "sr": sr, "engine": self.engine_name,
                 "name": f"{who}_{time.strftime('%Y%m%d-%H%M%S')}_{slug}"}
 
     def redo_line(self, take, index, new_text=None):
@@ -327,33 +696,70 @@ class Engine:
         line = take["lines"][index]
         if new_text is not None and new_text.strip():
             line["text"] = re.sub(r"\s+", " ", new_text.strip())
-        line["audio"] = self._generate(line["voice"], line["text"], take["style"])
+        line["audio"] = self._to_sr(self._generate(line["voice"], line["text"], take["style"]), self.sr, take["sr"])
         return line
 
+    def say(self, voice, text, style="Normal"):
+        """Quick one-off line (for previews). Returns a WAV path."""
+        audio = self._generate(voice, text, style)
+        return write_audio(TEMP_DIR / "preview.wav", audio, self.sr)
+
+    def preview_merge(self, parts, text, style="Normal"):
+        self.ensure_loaded()
+        if self.qwen is not None or self.model is None:
+            raise RuntimeError("Merging works with the Chatterbox and Chatterbox Turbo engines. "
+                               "Switch engine to preview a merge.")
+        import torch
+
+        exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
+        with self.lock, torch.inference_mode():
+            self.model.conds = self._merged_conds(parts, exag)
+            if self.engine_name == "Chatterbox Turbo":
+                wav = self.model.generate(apply_pronunciations(text), temperature=temp)
+            else:
+                wav = self.model.generate(strip_sound_tags(apply_pronunciations(text)),
+                                          exaggeration=exag, cfg_weight=cfg, temperature=temp)
+        return write_audio(TEMP_DIR / "merge_preview.wav", wav.squeeze(0).detach().cpu().numpy(), self.model.sr)
+
     @staticmethod
-    def assemble(take, only=None):
+    def assemble(take, only=None, with_times=False):
         sr = take["sr"]
         lines = take["lines"] if only is None else [take["lines"][only]]
         pause = np.zeros(int(sr * 0.25), dtype=np.float32)
         speaker_pause = np.zeros(int(sr * 0.45), dtype=np.float32)
-        parts = []
+        parts, times, t = [], [], 0.0
         for i, line in enumerate(lines):
+            dur = len(line["audio"]) / sr
+            times.append((t, t + dur, line["text"]))
             parts.append(line["audio"])
+            t += dur
             if i < len(lines) - 1:
-                parts.append(speaker_pause if lines[i + 1]["voice"] != line["voice"] else pause)
-        return np.concatenate(parts)
+                gap = speaker_pause if lines[i + 1]["voice"] != line["voice"] else pause
+                parts.append(gap)
+                t += len(gap) / sr
+        audio = np.concatenate(parts)
+        return (audio, times) if with_times else audio
 
-    def render(self, take, fx, fmt="MP3", only=None):
+    def render(self, take, fx, fmt="MP3", only=None, subtitles=False):
         """Apply the sound chain and write files.
 
         Full take -> (play_wav, saved_file, notes). Single line (only=i) -> (play_wav, None, notes).
+        With subtitles=True an .srt file is written next to the saved file.
         """
         import audiofx
 
-        audio, sr, notes = audiofx.process(self.assemble(take, only), take["sr"], fx, self.device or "cpu")
+        raw, times = self.assemble(take, only, with_times=True)
+        audio, sr, notes = audiofx.process(raw, take["sr"], fx, self.device or "cpu")
         if only is not None:
             return write_audio(TEMP_DIR / "line.wav", audio, sr), None, notes
         play = write_audio(TEMP_DIR / "last.wav", audio, sr)
         ext = ".mp3" if fmt.upper() == "MP3" else ".wav"
         saved = write_audio(OUTPUT_DIR / f"{take['name']}{ext}", audio, sr)
+        srt_path = saved.with_suffix(".srt")
+        if subtitles:
+            speed = float((fx or {}).get("speed", 1.0) or 1.0)
+            srt_path.write_text(build_srt(times, speed), encoding="utf-8")
+            notes.append("subtitles saved")
+        elif srt_path.exists():
+            srt_path.unlink()  # don't leave out-of-date subtitles next to a re-rendered file
         return play, saved, notes

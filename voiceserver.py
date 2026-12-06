@@ -160,8 +160,9 @@ class VoiceServer:
     def status(self):
         from engine import STYLES, Engine
 
-        loaded = self.engine.model is not None
+        loaded = self.engine.ready
         return {"app": "mynah", "version": self.version, "ready": self.ready, "loaded": loaded,
+                "engine": self.engine.engine_name if loaded else (self.engine.wanted or None),
                 "device": self.engine.device if loaded else None, "prefer": self.engine.prefer or "auto",
                 "listenLoaded": self._listener is not None and self._listener.pipe is not None,
                 "warming": self.warming, "voices": Engine.list_voices(), "styles": list(STYLES),

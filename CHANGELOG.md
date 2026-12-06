@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0
+- ⚙️ Engine picker: Chatterbox, Chatterbox Turbo (faster) and Qwen3-TTS (newest; one-time extra install with install-qwen.bat).
+- 😄 Sound tags with Chatterbox Turbo: [laugh] [chuckle] [sigh] [gasp] [cough] [groan] [sniff] [shush] [clear throat]. Use the "Add sound" menu. Other engines skip them.
+- 🧬 Merge voices: blend 2+ voices with sliders, preview, save as a new voice (Chatterbox engines).
+- 🗣 Pronunciations: fix words that come out wrong; applied to every voice and engine.
+- 📝 Subtitles: tick "Subtitles" to save a matching .srt file next to the audio.
+- 📝 Optional voice transcripts make Qwen3-TTS sound more like the person.
+- Mynah remembers your engine, theme and subtitle choice. The background voice server uses the engine you picked last.
+
 ## 1.4.0
 - 🎤 Other apps can now **listen** too: speech-to-text on this PC (Whisper), used by the Local AI Coding Manager's voice chat. The speech model downloads once, the first time it's used (about 1.6 GB on a graphics card, much smaller on the processor).
 - Faster first words: apps can get a voice ready ahead of time.

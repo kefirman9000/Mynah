@@ -14,7 +14,8 @@ REPO = "kefirman9000/mynah"
 BRANCH = "main"
 APP_DIR = Path(__file__).resolve().parent
 VERSION_FILE = APP_DIR / "VERSION"
-KEEP = {"voices", "outputs", "temp", ".venv", "log.txt", "log-server.txt", ".git"}
+KEEP = {"voices", "outputs", "temp", ".venv", ".venv-qwen", "log.txt", "log-server.txt",
+        "qwen-log.txt", ".git", "pronunciations.json", "settings.json"}
 TIMEOUT = 15
 
 

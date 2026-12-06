@@ -4,6 +4,7 @@ Drag audio files anywhere onto the window to make a voice, drag a .txt file to l
 If this window can't start, launch.py falls back to mynah_classic.py.
 """
 
+import json
 import queue
 import re
 import shutil
@@ -21,7 +22,8 @@ import numpy as np
 import audiofx
 import updater
 import voiceserver
-from engine import AUDIO_TYPES, OUTPUT_DIR, STYLES, TEMP_DIR, Engine, convert_audio
+from engine import (AUDIO_TYPES, DEFAULT_ENGINE, ENGINES, OUTPUT_DIR, SOUND_TAGS, STYLES, TEMP_DIR, Engine,
+                    convert_audio, load_pronunciations, qwen_installed, save_pronunciations)
 from mynah_classic import READ_ALOUD, REC_MAX, REC_SR, open_folder, play_wav, stop_audio
 
 try:  # drag & drop is optional - the app works without it
@@ -63,6 +65,25 @@ def split_drop(widget, data):
         return [p for p in widget.tk.splitlist(data) if p]
     except Exception:  # noqa: BLE001
         return [p for p in re.findall(r"\{([^}]*)\}|(\S+)", data) for p in p if p]
+
+
+SETTINGS_FILE = updater.APP_DIR / "settings.json"
+
+
+def load_settings():
+    try:
+        return json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(**changes):
+    data = load_settings()
+    data.update(changes)
+    try:
+        SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- small dialogs
@@ -261,6 +282,197 @@ class RecordDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+class MergeDialog(ctk.CTkToplevel):
+    """Pick 2+ voices, set how much of each, preview, save as a new voice."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Merge voices")
+        self.geometry("560x640")
+        self.resizable(False, True)
+        self.configure(fg_color=CARD)
+        f = app.fonts
+        ctk.CTkLabel(self, text="🧬  Merge voices", font=f["h2"], text_color=TEXT,
+                     anchor="w").pack(fill="x", padx=22, pady=(18, 2))
+        ctk.CTkLabel(self, text="Tick two or more voices and slide to set how much of each you want. "
+                                "Similar voices blend best. The strongest voice also sets the rhythm.",
+                     font=f["small"], text_color=MUTED, wraplength=500, justify="left",
+                     anchor="w").pack(fill="x", padx=22)
+
+        self.rows = {}
+        box = ctk.CTkScrollableFrame(self, fg_color=SOFT, corner_radius=12, height=230)
+        box.pack(fill="both", expand=True, padx=22, pady=12)
+        voices = [v for v in Engine.list_voices() if not app.engine.is_merged(v)]
+        if len(voices) < 2:
+            ctk.CTkLabel(box, text="You need at least two (non-merged) voices first.", font=f["body"],
+                         text_color=MUTED).pack(pady=30)
+        for v in voices:
+            row = ctk.CTkFrame(box, fg_color=ROW_BG, corner_radius=10)
+            row.pack(fill="x", padx=4, pady=3)
+            on = tk.BooleanVar(value=False)
+            weight = tk.DoubleVar(value=50)
+            pct = ctk.CTkLabel(row, text="", width=48, font=f["small"], text_color=MUTED)
+            ctk.CTkCheckBox(row, text=v, variable=on, width=150, font=f["body"], text_color=TEXT,
+                            command=self.update_pcts).pack(side="left", padx=10, pady=8)
+            ctk.CTkSlider(row, from_=0, to=100, number_of_steps=20, variable=weight, width=220,
+                          command=lambda _v: self.update_pcts()).pack(side="left", padx=6)
+            pct.pack(side="left", padx=6)
+            self.rows[v] = (on, weight, pct)
+
+        form = ctk.CTkFrame(self, fg_color="transparent")
+        form.pack(fill="x", padx=22)
+        ctk.CTkLabel(form, text="Test sentence", font=f["small"], text_color=MUTED, anchor="w").pack(fill="x")
+        self.test = ctk.CTkEntry(form, height=34, font=f["body"])
+        self.test.insert(0, "Hi there! This is what our merged voice sounds like.")
+        self.test.pack(fill="x", pady=(2, 8))
+        ctk.CTkLabel(form, text="Name for the new voice", font=f["small"], text_color=MUTED, anchor="w").pack(fill="x")
+        self.name = ctk.CTkEntry(form, height=34, font=f["body"], placeholder_text="e.g. Mix One")
+        self.name.pack(fill="x", pady=(2, 0))
+        self.status = ctk.CTkLabel(self, text="", font=f["small"], text_color=MUTED, wraplength=500,
+                                   justify="left", anchor="w")
+        self.status.pack(fill="x", padx=22, pady=(8, 0))
+
+        btns = ctk.CTkFrame(self, fg_color="transparent")
+        btns.pack(fill="x", padx=22, pady=16)
+        self.preview_btn = ctk.CTkButton(btns, text="▶  Preview", width=120, height=38, font=f["button"],
+                                         fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.preview)
+        self.preview_btn.pack(side="left")
+        ctk.CTkButton(btns, text="💾  Save voice", width=130, height=38, font=f["button"], fg_color=GREEN,
+                      hover_color=GREEN_HOVER, command=self.save).pack(side="left", padx=8)
+        ctk.CTkButton(btns, text="Close", width=80, height=38, font=f["body"], fg_color="transparent",
+                      hover_color=SOFT_HOVER, text_color=MUTED, command=self.destroy).pack(side="right")
+        self.update_pcts()
+        self.transient(app)
+        self.after(150, self._grab)
+
+    def _grab(self):
+        try:
+            self.grab_set()
+            self.lift()
+        except tk.TclError:
+            pass
+
+    def parts(self):
+        return [{"voice": v, "weight": float(w.get())} for v, (on, w, _) in self.rows.items()
+                if on.get() and float(w.get()) > 0]
+
+    def update_pcts(self):
+        parts = self.parts()
+        total = sum(p["weight"] for p in parts) or 1
+        chosen = {p["voice"]: p["weight"] for p in parts}
+        for v, (_, _, lbl) in self.rows.items():
+            lbl.configure(text=f"{round(chosen[v] / total * 100)}%" if v in chosen else "")
+
+    def set_status(self, msg, color=MUTED):
+        self.status.configure(text=msg, text_color=color)
+
+    def preview(self):
+        parts = self.parts()
+        if len(parts) < 2:
+            self.set_status("Tick at least two voices.", WARN_TEXT)
+            return
+        if self.app.busy:
+            self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
+            return
+        self.preview_btn.configure(state="disabled", text="Making…")
+        self.set_status("Making a preview…")
+        self.app.preview_merge(parts, self.test.get().strip() or "Hello there!", self)
+
+    def preview_done(self, ok, msg):
+        try:
+            self.preview_btn.configure(state="normal", text="▶  Preview")
+            self.set_status(msg, OK_TEXT if ok else ERR_TEXT)
+        except tk.TclError:
+            pass  # dialog was closed
+
+    def save(self):
+        try:
+            name, mix = self.app.engine.save_merged_voice(self.name.get(), self.parts())
+        except ValueError as e:
+            self.set_status(str(e), ERR_TEXT)
+            return
+        self.app.refresh_voices(select=name)
+        self.app.set_status(f"🧬 Saved merged voice “{name}” ({mix}).", OK_TEXT)
+        self.destroy()
+
+
+class PronunciationDialog(ctk.CTkToplevel):
+    """Words the voice says wrong -> how to say them. Applied everywhere automatically."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("Pronunciations")
+        self.geometry("620x600")
+        self.configure(fg_color=CARD)
+        f = app.fonts
+        ctk.CTkLabel(self, text="🗣  Pronunciations", font=f["h2"], text_color=TEXT,
+                     anchor="w").pack(fill="x", padx=22, pady=(18, 2))
+        ctk.CTkLabel(self, text="If a word comes out wrong, write it the way it sounds. "
+                                "Example: kefirman → keh-feer-man, GIF → jif. Applies to every voice and engine. "
+                                "Use ▶ to test.", font=f["small"], text_color=MUTED, wraplength=560,
+                     justify="left", anchor="w").pack(fill="x", padx=22)
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=30, pady=(12, 0))
+        ctk.CTkLabel(head, text="Word", width=200, anchor="w", font=f["small"], text_color=MUTED).pack(side="left")
+        ctk.CTkLabel(head, text="Say it like", width=200, anchor="w", font=f["small"],
+                     text_color=MUTED).pack(side="left", padx=28)
+        self.box = ctk.CTkScrollableFrame(self, fg_color=SOFT, corner_radius=12)
+        self.box.pack(fill="both", expand=True, padx=22, pady=6)
+        self.rows = []
+        for d in load_pronunciations():
+            self.add_row(d["word"], d["say"])
+        if not self.rows:
+            self.add_row()
+        btns = ctk.CTkFrame(self, fg_color="transparent")
+        btns.pack(fill="x", padx=22, pady=16)
+        ctk.CTkButton(btns, text="＋  Add word", width=120, height=38, font=f["body"], fg_color=SOFT,
+                      hover_color=SOFT_HOVER, text_color=TEXT, command=self.add_row).pack(side="left")
+        ctk.CTkButton(btns, text="💾  Save", width=110, height=38, font=f["button"], fg_color=GREEN,
+                      hover_color=GREEN_HOVER, command=self.save).pack(side="right")
+        ctk.CTkButton(btns, text="Cancel", width=80, height=38, font=f["body"], fg_color="transparent",
+                      hover_color=SOFT_HOVER, text_color=MUTED, command=self.destroy).pack(side="right", padx=8)
+        self.transient(app)
+        self.after(150, self._grab)
+
+    def _grab(self):
+        try:
+            self.grab_set()
+            self.lift()
+        except tk.TclError:
+            pass
+
+    def add_row(self, word="", say=""):
+        f = self.app.fonts
+        row = ctk.CTkFrame(self.box, fg_color="transparent")
+        row.pack(fill="x", pady=3)
+        w = ctk.CTkEntry(row, width=200, height=32, font=f["body"], placeholder_text="word")
+        w.insert(0, word)
+        w.pack(side="left", padx=(4, 6))
+        ctk.CTkLabel(row, text="→", font=f["body"], text_color=MUTED).pack(side="left")
+        s_ = ctk.CTkEntry(row, width=200, height=32, font=f["body"], placeholder_text="say it like")
+        s_.insert(0, say)
+        s_.pack(side="left", padx=6)
+        ctk.CTkButton(row, text="▶", width=34, height=32, font=f["button"], fg_color=SOFT, hover_color=SOFT_HOVER,
+                      text_color=TEXT, command=lambda: self.app.say_test(s_.get() or w.get())).pack(side="left")
+        entry = (row, w, s_)
+        ctk.CTkButton(row, text="✕", width=34, height=32, font=f["button"], fg_color="transparent",
+                      hover_color=SOFT_HOVER, text_color=MUTED,
+                      command=lambda: self.remove_row(entry)).pack(side="left", padx=4)
+        self.rows.append(entry)
+
+    def remove_row(self, entry):
+        entry[0].destroy()
+        self.rows.remove(entry)
+
+    def save(self):
+        items = save_pronunciations([{"word": w.get(), "say": s_.get()} for _, w, s_ in self.rows])
+        self.app.set_status(f"🗣 Saved {len(items)} pronunciation{'s' if len(items) != 1 else ''}. "
+                            "They're used from now on.", OK_TEXT)
+        self.destroy()
+
+
 # ---------------------------------------------------------------- main window
 _BASE = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
 
@@ -287,6 +499,10 @@ class MainWindow(*_BASE):
         self._last_drop = (0.0, "")
         self.line_rows = []
 
+        self.settings = load_settings()
+        self.engine_name = self.settings.get("engine", DEFAULT_ENGINE)
+        if self.engine_name not in ENGINES or (self.engine_name == "Qwen3-TTS" and not qwen_installed()):
+            self.engine_name = DEFAULT_ENGINE
         self.title(f"Mynah  v{updater.local_version()}")
         self.geometry("1220x820")
         self.minsize(1060, 720)
@@ -373,9 +589,11 @@ class MainWindow(*_BASE):
         ctk.CTkLabel(top, text="🐦  Mynah", font=self.fonts["title"], text_color=TEXT).pack(side="left")
         ctk.CTkLabel(top, text="   Make any voice say anything — everything stays on your PC.",
                      font=self.fonts["body"], text_color=MUTED).pack(side="left", pady=(6, 0))
-        self.theme_var = tk.StringVar(value="System")
+        theme = self.settings.get("theme", "System")
+        self.theme_var = tk.StringVar(value=theme if theme in ("Light", "Dark", "System") else "System")
+        ctk.set_appearance_mode(self.theme_var.get().lower())
         ctk.CTkSegmentedButton(top, values=["Light", "Dark", "System"], variable=self.theme_var,
-                               command=lambda v: ctk.set_appearance_mode(v.lower()),
+                               command=self.set_theme,
                                font=self.fonts["small"]).pack(side="right")
         self.check_btn = ctk.CTkButton(top, text="Check for updates", width=140, height=30, fg_color="transparent",
                                        hover_color=SOFT_HOVER, text_color=ACCENT, font=self.fonts["small"],
@@ -402,6 +620,8 @@ class MainWindow(*_BASE):
                                             text_color=TEXT, dynamic_resizing=False)
         self.voice_menu.pack(side="left")
         self.soft_button(row, "▶  Hear it", self.hear_voice, width=100).pack(side="left", padx=8)
+        self.soft_button(row, "🧬  Merge", self.open_merge, width=100).pack(side="left")
+        self.soft_button(row, "📝", self.edit_transcript, width=40).pack(side="left", padx=8)
         self.soft_button(row, "🗑", self.delete_voice, width=40).pack(side="left")
 
         self.drop_zone = ctk.CTkFrame(b, fg_color=DROP_BG, border_color=DROP_BORDER, border_width=2,
@@ -444,11 +664,32 @@ class MainWindow(*_BASE):
         self.style_var = tk.StringVar(value="Normal")
         ctk.CTkSegmentedButton(row, values=list(STYLES), variable=self.style_var,
                                font=self.fonts["small"]).pack(side="left", padx=10)
-        self.soft_button(row, "👥  Add speaker", self.add_speaker, width=130).pack(side="right")
+        row2 = ctk.CTkFrame(b, fg_color="transparent")
+        row2.pack(fill="x", pady=(8, 0))
+        self.sound_menu = ctk.CTkOptionMenu(row2, values=["😄  Add sound…"] + [f"[{t}]" for t in SOUND_TAGS],
+                                            command=self.insert_sound, width=150, height=34,
+                                            font=self.fonts["body"], dropdown_font=self.fonts["body"],
+                                            fg_color=SOFT, button_color=SOFT_HOVER, button_hover_color=DROP_BORDER,
+                                            text_color=TEXT, dynamic_resizing=False)
+        self.sound_menu.pack(side="left")
+        self.soft_button(row2, "👥  Add speaker", self.add_speaker, width=130).pack(side="left", padx=8)
+        self.soft_button(row2, "🗣  Pronunciations", self.open_pronunciations, width=150).pack(side="left")
 
     # ============================================================ 3. speak
     def _build_speak(self, parent):
         b = self.card(parent, "3", "Speak")
+        erow = ctk.CTkFrame(b, fg_color="transparent")
+        erow.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(erow, text="Engine", font=self.fonts["body"], text_color=MUTED).pack(side="left")
+        self.engine_var = tk.StringVar(value=self.engine_name)
+        self.engine_menu = ctk.CTkOptionMenu(erow, variable=self.engine_var, values=list(ENGINES),
+                                             command=self.choose_engine, width=180, height=32,
+                                             font=self.fonts["body"], dropdown_font=self.fonts["body"],
+                                             dynamic_resizing=False)
+        self.engine_menu.pack(side="left", padx=10)
+        self.engine_desc = ctk.CTkLabel(erow, text=ENGINES[self.engine_name], font=self.fonts["small"],
+                                        text_color=MUTED, anchor="w", justify="left", wraplength=380)
+        self.engine_desc.pack(side="left", fill="x", expand=True)
         self.speak_btn = ctk.CTkButton(b, text="🔊   SPEAK", height=56, corner_radius=14, font=self.fonts["speak"],
                                        fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.speak)
         self.speak_btn.pack(fill="x")
@@ -467,6 +708,10 @@ class MainWindow(*_BASE):
         self.fmt_var = tk.StringVar(value="MP3")
         ctk.CTkSegmentedButton(row, values=["MP3", "WAV"], variable=self.fmt_var,
                                font=self.fonts["small"]).pack(side="right")
+        self.subs_var = tk.BooleanVar(value=bool(self.settings.get("subtitles", False)))
+        ctk.CTkCheckBox(row, text="📝 Subtitles", variable=self.subs_var, width=110, font=self.fonts["small"],
+                        text_color=TEXT, command=lambda: save_settings(subtitles=bool(self.subs_var.get()))
+                        ).pack(side="right", padx=10)
 
     # ============================================================ sound
     def _build_sound(self, parent):
@@ -615,6 +860,7 @@ class MainWindow(*_BASE):
         state = "disabled" if busy else "normal"
         self.rec_btn.configure(state=state)
         self.files_btn.configure(state=state)
+        self.engine_menu.configure(state=state)
         if busy and stoppable:
             self.speak_btn.configure(state="normal", text="✖   STOP", fg_color=RED, hover_color=RED_HOVER,
                                      command=self.request_stop)
@@ -637,11 +883,11 @@ class MainWindow(*_BASE):
     # ============================================================ engine
     def _start_server_and_engine(self):
         self.server_on = self.voice_server.take_over()
-        self._load_engine()
+        self._load_engine(self.engine_name)
 
-    def _load_engine(self):
+    def _load_engine(self, name=DEFAULT_ENGINE):
         try:
-            device = self.engine.load()
+            device = self.engine.load(name)
         except ImportError as e:
             raise RuntimeError(f"Setup isn't finished ({e}).\n\nClose Mynah, double-click setup.bat, "
                                "then start Mynah again.") from e
@@ -652,8 +898,14 @@ class MainWindow(*_BASE):
         self.set_busy(False)
         if self.server_on:
             self.voice_server.set_ready(device)
+        name = self.engine.engine_name or DEFAULT_ENGINE
+        self.engine_name = name
+        self.engine_var.set(name)
+        self.engine_desc.configure(text=ENGINES[name])
+        self.engine_menu.configure(state="normal")
+        save_settings(engine=name)
         if device == "cuda":
-            self.set_status("✅ Ready! (using your graphics card)", OK_TEXT)
+            self.set_status(f"✅ Ready! ({name}, using your graphics card)", OK_TEXT)
         else:
             self.set_status("✅ Ready — but running on the CPU, so it will be slow. Updating your NVIDIA "
                             "driver and re-running setup.bat may fix that.", WARN_TEXT)
@@ -661,6 +913,10 @@ class MainWindow(*_BASE):
     def on_error(self, msg):
         self.stop_spinner()
         self.set_busy(False)
+        self.engine_menu.configure(state="normal")
+        if self.engine.engine_name and self.engine_var.get() != self.engine.engine_name:
+            self.engine_var.set(self.engine.engine_name)
+            self.engine_desc.configure(text=ENGINES[self.engine.engine_name])
         self.set_status(f"❌ {msg}", ERR_TEXT)
         messagebox.showerror("Mynah", msg)
 
@@ -745,6 +1001,126 @@ class MainWindow(*_BASE):
         import os
         os._exit(0)
 
+    # ============================================================ settings / engine
+    def set_theme(self, value):
+        ctk.set_appearance_mode(value.lower())
+        save_settings(theme=value)
+
+    def choose_engine(self, name):
+        if name == self.engine.engine_name:
+            return
+        if self.busy:
+            self.engine_var.set(self.engine.engine_name or self.engine_name)
+            return
+        if name == "Qwen3-TTS" and not qwen_installed():
+            self.engine_var.set(self.engine.engine_name or DEFAULT_ENGINE)
+            if messagebox.askyesno("Install Qwen3-TTS?",
+                                   "Qwen3-TTS needs a one-time extra install (about 3 GB, 5–15 minutes).\n\n"
+                                   "Start it now? A black window will show the progress. When it says Done, "
+                                   "pick Qwen3-TTS here again."):
+                self.launch_installer("install-qwen.bat")
+            return
+        self.engine_desc.configure(text=ENGINES[name])
+        self.set_busy(True, f"Switching to {name}… (the first time it downloads the model — a few GB)")
+        self.start_spinner()
+        self.run_bg(self._load_engine, name)
+
+    @staticmethod
+    def launch_installer(bat):
+        import os
+        import subprocess
+        path = updater.APP_DIR / bat
+        if sys.platform.startswith("win"):
+            subprocess.Popen(["cmd", "/c", "start", "", str(path)], cwd=str(updater.APP_DIR))
+        else:
+            os.system(f'"{path}" &')
+
+    def insert_sound(self, choice):
+        self.sound_menu.set("😄  Add sound…")
+        if not choice.startswith("["):
+            return
+        if self.engine.engine_name != "Chatterbox Turbo":
+            if messagebox.askyesno("Sound tags", f"{choice} only works with the Chatterbox Turbo engine "
+                                                 "(other engines skip it).\n\nSwitch to Chatterbox Turbo now?"):
+                self.engine_var.set("Chatterbox Turbo")
+                self.choose_engine("Chatterbox Turbo")
+        box = getattr(self.text, "_textbox", self.text)
+        box.insert("insert", f" {choice} ")
+        box.focus_set()
+
+    def open_pronunciations(self):
+        PronunciationDialog(self)
+
+    def open_merge(self):
+        if self.engine.engine_name == "Qwen3-TTS":
+            messagebox.showinfo("Merge voices", "Merging works with the Chatterbox engines. You can still make "
+                                                "merged voices here, but to preview them switch the engine to "
+                                                "Chatterbox or Chatterbox Turbo.")
+        MergeDialog(self)
+
+    def preview_merge(self, parts, text, dialog):
+        self.set_busy(True, "Previewing the merged voice…")
+        self.start_spinner()
+
+        def work():
+            try:
+                path = self.engine.preview_merge(parts, text, self.style_var.get())
+                self.events.put(("merge_preview", (dialog, True, path)))
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                self.events.put(("merge_preview", (dialog, False, str(e))))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_merge_preview(self, data):
+        dialog, ok, result = data
+        self.stop_spinner()
+        self.set_busy(False, "")
+        if ok:
+            play_wav(result)
+            dialog.preview_done(True, "▶ Playing the preview. Adjust the sliders and try again, or save it.")
+        else:
+            dialog.preview_done(False, f"❌ {result}")
+
+    def say_test(self, text):
+        v = self.current_voice()
+        if not text.strip():
+            return
+        if not v:
+            messagebox.showinfo("Mynah", "Pick a voice in step 1 first.")
+            return
+        if self.busy:
+            return
+        self.set_busy(True, f"Testing “{text}”…")
+        self.run_bg(self._say, v, text)
+
+    def _say(self, voice, text):
+        self.events.put(("said", self.engine.say(voice, text, self.style_var.get())))
+
+    def on_said(self, path):
+        self.set_busy(False, "")
+        play_wav(path)
+
+    def edit_transcript(self):
+        v = self.current_voice()
+        if not v:
+            messagebox.showinfo("Mynah", "Pick a voice first.")
+            return
+        if self.engine.is_merged(v):
+            info = self.engine.voice_info(v)
+            messagebox.showinfo("Merged voice", f"“{v}” is a merged voice: {info.get('mix', '')}.\n\n"
+                                "To improve it for Qwen3-TTS, add a transcript to its strongest voice.")
+            return
+        current = self.engine.transcript(v)
+        if not current and self.engine.voice_info(v).get("recorded"):
+            current = READ_ALOUD  # recorded in Mynah: probably the read-aloud text (check it!)
+        text = AskDialog.ask(self, "Voice transcript (optional)",
+                             f"Type exactly what is said in “{v}”'s sample (▶ Hear it to check).\n"
+                             "This only helps the Qwen3-TTS engine sound more like them. Leave empty to skip.",
+                             value=current, multiline=True)
+        if text is not None:
+            self.engine.set_transcript(v, text)
+            self.set_status("📝 Transcript saved." if text else "📝 Transcript cleared.", OK_TEXT)
+
     # ============================================================ voices
     def new_voice(self):
         files = filedialog.askopenfilenames(
@@ -757,9 +1133,9 @@ class MainWindow(*_BASE):
         d = RecordDialog(self)
         self.wait_window(d)
         if d.result:
-            self._name_and_make([str(d.result)], "My voice")
+            self._name_and_make([str(d.result)], "My voice", extra={"recorded": True})
 
-    def _name_and_make(self, files, guess):
+    def _name_and_make(self, files, guess, extra=None):
         count = f"{len(files)} file{'s' if len(files) != 1 else ''}"
         name = AskDialog.ask(self, "Name this voice",
                              f"What should this voice be called? ({count})\n"
@@ -772,10 +1148,10 @@ class MainWindow(*_BASE):
                 return
         self.set_busy(True, "Making the voice…")
         self.start_spinner()
-        self.run_bg(self._make_voice, name, list(files), self.clean_var.get())
+        self.run_bg(self._make_voice, name, list(files), self.clean_var.get(), extra)
 
-    def _make_voice(self, name, files, clean):
-        result = self.engine.create_voice(name, files, clean=clean,
+    def _make_voice(self, name, files, clean, extra=None):
+        result = self.engine.create_voice(name, files, clean=clean, extra_info=extra,
                                           progress=lambda m: self.events.put(("status", m)))
         self.events.put(("voice_made", result))
 
@@ -795,14 +1171,21 @@ class MainWindow(*_BASE):
 
     def hear_voice(self):
         v = self.current_voice()
-        if v:
+        if v and self.engine.is_merged(v):
+            if not self.engine.ready:
+                messagebox.showinfo("Mynah", "Wait until the voice engine is ready.")
+                return
+            self.say_test(f"Hi! This is {v}, a merged voice.")
+        elif v:
             play_wav(Engine.reference_path(v))
         else:
             messagebox.showinfo("Mynah", "Make a voice first — drop audio files in step 1, or Record.")
 
     def delete_voice(self):
         v = self.current_voice()
-        if v and messagebox.askyesno("Delete voice", f"Delete the voice “{v}”?"):
+        users = self.engine.used_by(v) if v else []
+        warn = f"\n\nThese merged voices use it and will stop working: {', '.join(users)}" if users else ""
+        if v and messagebox.askyesno("Delete voice", f"Delete the voice “{v}”?{warn}"):
             self.engine.delete_voice(v)
             self.refresh_voices()
 
@@ -845,13 +1228,14 @@ class MainWindow(*_BASE):
         self.stop_flag = False
         self.progress.set(0)
         self.set_busy(True, "Getting the voice ready…", stoppable=True)
-        self.run_bg(self._speak, voice, text, self.style_var.get(), self.fx(), self.fmt_var.get())
+        self.run_bg(self._speak, voice, text, self.style_var.get(), self.fx(), self.fmt_var.get(),
+                    bool(self.subs_var.get()))
 
     def request_stop(self):
         self.stop_flag = True
         self.set_status("Stopping after this sentence…")
 
-    def _speak(self, voice, text, style, fx, fmt):
+    def _speak(self, voice, text, style, fx, fmt, subs=False):
         take = self.engine.make_take(voice, text, style,
                                      on_progress=lambda i, n, v: self.events.put(("progress", (i, n, v))),
                                      should_stop=lambda: self.stop_flag)
@@ -859,7 +1243,7 @@ class MainWindow(*_BASE):
             self.events.put(("spoken", None))
             return
         self.events.put(("status", "Finishing the sound…"))
-        play, saved, notes = self.engine.render(take, fx, fmt)
+        play, saved, notes = self.engine.render(take, fx, fmt, subtitles=subs)
         self.events.put(("spoken", (take, play, saved, notes)))
 
     def on_progress(self, data):
@@ -919,10 +1303,10 @@ class MainWindow(*_BASE):
         stop_audio()
         self.set_busy(True, "Applying sound…")
         self.start_spinner()
-        self.run_bg(self._apply_fx, self.fx(), self.fmt_var.get())
+        self.run_bg(self._apply_fx, self.fx(), self.fmt_var.get(), bool(self.subs_var.get()))
 
-    def _apply_fx(self, fx, fmt):
-        self.events.put(("rendered", self.engine.render(self.take, fx, fmt)))
+    def _apply_fx(self, fx, fmt, subs):
+        self.events.put(("rendered", self.engine.render(self.take, fx, fmt, subtitles=subs)))
 
     def on_rendered(self, data):
         self.stop_spinner(1)
@@ -981,7 +1365,7 @@ class MainWindow(*_BASE):
             self.line_rows[i].configure(fg_color=ROW_ACTIVE)
         self.set_busy(True, f"Redoing line {i + 1}…")
         self.start_spinner()
-        self.run_bg(self._redo_line, i, new_text, self.fx(), self.fmt_var.get())
+        self.run_bg(self._redo_line, i, new_text, self.fx(), self.fmt_var.get(), bool(self.subs_var.get()))
 
     def edit_line(self, i):
         if not self.need_take():
@@ -992,10 +1376,10 @@ class MainWindow(*_BASE):
         if new:
             self.redo_line(i, new)
 
-    def _redo_line(self, i, new_text, fx, fmt):
+    def _redo_line(self, i, new_text, fx, fmt, subs=False):
         self.engine.redo_line(self.take, i, new_text)
         line_play, _, _ = self.engine.render(self.take, fx, only=i)
-        play, saved, notes = self.engine.render(self.take, fx, fmt)
+        play, saved, notes = self.engine.render(self.take, fx, fmt, subtitles=subs)
         self.events.put(("line_redone", (i, line_play, play, saved, notes)))
 
     def on_line_redone(self, data):
@@ -1010,6 +1394,10 @@ class MainWindow(*_BASE):
 
     def on_close(self):
         stop_audio()
+        try:
+            self.engine.unload()
+        except Exception:  # noqa: BLE001
+            pass
         self.destroy()
         import os
         os._exit(0)

@@ -44,6 +44,23 @@ The saved file is updated automatically.
 - Keep **🧹 Clean up background noise** ticked (it's on by default).
 - Long files are OK: give it a whole video or podcast, and Mynah picks the clearest ~18 seconds of the main speaker, skipping silence, music-like parts and other people as best it can. Click **▶ Hear it** to check what it picked.
 
+### Engines
+Pick one above the SPEAK button:
+- **Chatterbox**: the original. Speaking styles (Expressive, Very dramatic) have the most effect here.
+- **Chatterbox Turbo**: faster, and understands sound tags. Pick one from **😄 Add sound** or type them: `[laugh]` `[chuckle]` `[sigh]` `[gasp]` `[cough]` `[groan]` `[sniff]` `[shush]` `[clear throat]`. Other engines skip the tags.
+- **Qwen3-TTS**: the newest and most natural. It needs a one-time extra install: double-click `install-qwen.bat` (about 3 GB), or pick it in the menu and Mynah offers to start the install. For the best match, click **📝** next to a voice and type what's said in its sample (optional).
+
+All three are licensed for commercial use (Chatterbox: MIT, Qwen3-TTS: Apache 2.0).
+
+### Merge voices
+Click **🧬 Merge**, tick two or more voices, and use the sliders to set how much of each you want. Click **▶ Preview**, adjust, then **💾 Save voice**. The merged voice shows up in your list like any other. Similar voices blend best; the strongest voice also sets the rhythm. Merging uses the Chatterbox engines. With Qwen3-TTS, a merged voice speaks as its strongest voice.
+
+### Pronunciations
+Click **🗣 Pronunciations** and add words that come out wrong, spelled the way they sound (for example `GIF → jif`). They're used for every voice and engine. Use ▶ to test.
+
+### Subtitles
+Tick **📝 Subtitles** under SPEAK, and a matching `.srt` caption file is saved next to the audio. Drop both into your video editor.
+
 ### Conversations with several voices
 Start a line with a saved voice's name in square brackets. The **👥 Add speaker** button types it for you (pick the voice in step 1, then click it).
 
@@ -65,6 +82,8 @@ It only listens on this computer (127.0.0.1, port 47830); websites and other com
 Other apps can also use Mynah to **turn speech into text** (for talking to the Local AI Coding Manager), save
 replies as **MP3**, and ask Mynah to **free its graphics memory** when a big AI model needs room. The Local AI
 Coding Manager, Stick Explainer, 3D Explainer and Shelf Reader all list your Mynah voices.
+
+Other apps use the **engine you picked last** in Mynah (Turbo sound tags like `[laugh]` work there too), and merged voices and your pronunciation list apply to them as well.
 
 ## Look
 

@@ -7,3 +7,7 @@ __pycache__/
 *.pyc
 *.new
 log-server.txt
+.venv-qwen/
+qwen-log.txt
+pronunciations.json
+settings.json
