@@ -682,13 +682,59 @@ class Engine:
         self._use_voice(voice, exag)
         with torch.inference_mode():
             if self.engine_name == "Chatterbox Turbo":
-                wav = self.model.generate(text, temperature=temp)
+                return self._turbo_say(text, temp)
             else:
                 spoken = strip_sound_tags(text)
                 if not spoken:
                     return np.zeros(int(self.model.sr * 0.4), dtype=np.float32), self.model.sr
                 wav = self.model.generate(spoken, exaggeration=exag, cfg_weight=cfg, temperature=temp)
         return wav.squeeze(0).detach().cpu().numpy().astype(np.float32), self.model.sr
+
+    # Chatterbox Turbo writes speech step by step and sometimes doesn't stop at the end of
+    # the text: it says the sentence again ("restarts") until it runs out of room. So Turbo
+    # gets one sentence (or a short group) at a time, and each result is checked against
+    # how long those words can take to say: too long = it looped -> try again more strictly,
+    # and if that's still too long, keep only the part that fits.
+    TURBO_PIECE = 160
+
+    @staticmethod
+    def _turbo_pieces(text):
+        sents = [x.strip() for x in re.findall(r"[^.!?…]+(?:[.!?…]+[\"')\]]*|$)", text) if x.strip()]
+        out = []
+        for st in sents:
+            if out and len(out[-1]) + len(st) < Engine.TURBO_PIECE:
+                out[-1] += " " + st
+            else:
+                out.append(st)
+        return out or [text]
+
+    @staticmethod
+    def _turbo_max_seconds(text):
+        tags = len(SOUND_TAG_RE.findall(text))
+        words = strip_sound_tags(text)
+        return 1.0 + 0.1 * len(words) + 1.5 * tags   # ~10 characters a second is already slow speech
+
+    def _turbo_say(self, text, temp):
+        sr = self.model.sr
+        parts = []
+        for piece in self._turbo_pieces(text):
+            limit = self._turbo_max_seconds(piece)
+            best = None
+            for attempt, (t, rep) in enumerate([(temp, 1.2), (min(temp, 0.6), 1.4), (0.5, 1.6)]):
+                wav = self.model.generate(piece, temperature=t, repetition_penalty=rep)
+                a = wav.squeeze(0).detach().cpu().numpy().astype(np.float32)
+                if best is None or len(a) < len(best):
+                    best = a
+                if len(a) / sr <= limit:
+                    break
+                print(f"[turbo] looped ({len(a) / sr:.1f}s for {len(piece)} characters), trying again ({attempt + 1})")
+            if len(best) / sr > limit:   # still too long: keep the part that fits, with a short fade
+                keep = int(limit * sr)
+                fade = min(int(0.08 * sr), keep)
+                best = best[:keep].copy()
+                best[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+            parts += [best, np.zeros(int(0.12 * sr), dtype=np.float32)]
+        return np.concatenate(parts[:-1]) if parts else np.zeros(int(0.4 * sr), dtype=np.float32), sr
 
     @staticmethod
     def _to_sr(audio, sr, target):

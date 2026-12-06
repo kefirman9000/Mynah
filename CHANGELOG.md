@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.4
+- Fix: Chatterbox Turbo sometimes repeated a line ("restarted" it) a few times. Turbo now gets one sentence (or a short group) at a time, and Mynah checks each result: if it's much longer than the words could take, Turbo looped, so it tries again more strictly; if it still runs long, the repeat is cut off with a short fade.
+
 ## 1.5.3
 - Fix: Mynah couldn't start with the Chatterbox Turbo engine (a line of code that newer Python accepts, but the Python 3.11 Mynah uses doesn't). Every file is now checked against Python 3.11.
 
