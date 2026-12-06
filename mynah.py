@@ -1,158 +1,184 @@
-"""Mynah - simple voice cloning desktop app.
+"""Mynah - simple voice cloning desktop app (modern window).
 
-Step 1: pick a voice (or make one from audio files)
-Step 2: type what it should say
-Step 3: press SPEAK
+Drag audio files anywhere onto the window to make a voice, drag a .txt file to load text.
+If this window can't start, launch.py falls back to mynah_classic.py.
 """
 
-import os
 import queue
+import re
 import shutil
-import subprocess
 import sys
 import threading
+import time
 import traceback
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox
 
+import customtkinter as ctk
 import numpy as np
 
 import audiofx
 import updater
 from engine import AUDIO_TYPES, OUTPUT_DIR, STYLES, TEMP_DIR, Engine, convert_audio
+from mynah_classic import READ_ALOUD, REC_MAX, REC_SR, open_folder, play_wav, stop_audio
 
-BG = "#f4f5f7"
-CARD = "#ffffff"
-ACCENT = "#2563eb"
-ACCENT_DARK = "#1d4ed8"
-GREEN = "#16a34a"
-TEXT = "#111827"
-MUTED = "#6b7280"
-FONT = ("Segoe UI", 11)
-FONT_BIG = ("Segoe UI", 13, "bold")
-FONT_TITLE = ("Segoe UI", 20, "bold")
+try:  # drag & drop is optional - the app works without it
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+except Exception:  # noqa: BLE001
+    TkinterDnD = None
+    DND_FILES = None
 
+TEXT_TYPES = (".txt", ".md", ".srt", ".text")
 
-# ------------------------------------------------------------------ audio playback
-def play_wav(path):
-    if sys.platform.startswith("win"):
-        import winsound
-        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
-    elif sys.platform == "darwin":
-        subprocess.Popen(["afplay", str(path)])
-    else:
-        for player in ("paplay", "aplay", "ffplay"):
-            if shutil.which(player):
-                args = [player, str(path)] + (["-nodisp", "-autoexit"] if player == "ffplay" else [])
-                subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                return
-
-
-def stop_audio():
-    if sys.platform.startswith("win"):
-        import winsound
-        winsound.PlaySound(None, 0)
-
-
-def open_folder(path):
-    if sys.platform.startswith("win"):
-        os.startfile(path)  # noqa: S606
-    elif sys.platform == "darwin":
-        subprocess.Popen(["open", str(path)])
-    else:
-        subprocess.Popen(["xdg-open", str(path)])
+# ---------------------------------------------------------------- colours (light, dark)
+BG = ("#eef1f6", "#12141a")
+CARD = ("#ffffff", "#1b1e27")
+CARD_BORDER = ("#e3e7ee", "#272b36")
+TEXT = ("#111827", "#eef0f4")
+MUTED = ("#6b7280", "#9aa3b2")
+ACCENT = ("#2563eb", "#3b82f6")
+ACCENT_HOVER = ("#1d4ed8", "#2563eb")
+GREEN = ("#16a34a", "#22c55e")
+GREEN_HOVER = ("#15803d", "#16a34a")
+RED = ("#dc2626", "#ef4444")
+RED_HOVER = ("#b91c1c", "#dc2626")
+SOFT = ("#eef2f7", "#252a36")
+SOFT_HOVER = ("#e2e8f0", "#2f3544")
+DROP_BG = ("#eff6ff", "#162033")
+DROP_BORDER = ("#93c5fd", "#3b5b9a")
+DROP_ACTIVE = ("#dbeafe", "#1d3a6b")
+WARN_BG = ("#fef3c7", "#3a2f12")
+WARN_TEXT = ("#92400e", "#fcd34d")
+OK_TEXT = ("#15803d", "#4ade80")
+ERR_TEXT = ("#b91c1c", "#f87171")
+ROW_BG = ("#f8fafc", "#222633")
+ROW_ACTIVE = ("#dbeafe", "#1e3a8a")
 
 
-# ------------------------------------------------------------------ widgets
-def big_button(parent, text, command, color=ACCENT, hover=ACCENT_DARK, font=FONT_BIG, **kw):
-    kw.setdefault("padx", 16)
-    kw.setdefault("pady", 8)
-    b = tk.Button(parent, text=text, command=command, bg=color, fg="white",
-                  activebackground=hover, activeforeground="white", relief="flat",
-                  font=font, cursor="hand2", bd=0, **kw)
-    b.base = color
-    b.bind("<Enter>", lambda e: b.config(bg=hover) if str(b["state"]) != "disabled" and b.base == color else None)
-    b.bind("<Leave>", lambda e: b.config(bg=b.base))
-    return b
+def split_drop(widget, data):
+    """tkdnd gives '{C:/a b.wav} C:/c.wav' - turn it into a list of paths."""
+    try:
+        return [p for p in widget.tk.splitlist(data) if p]
+    except Exception:  # noqa: BLE001
+        return [p for p in re.findall(r"\{([^}]*)\}|(\S+)", data) for p in p if p]
 
 
-def small_button(parent, text, command):
-    return tk.Button(parent, text=text, command=command, bg="#e5e7eb", fg=TEXT,
-                     activebackground="#d1d5db", relief="flat", font=FONT,
-                     cursor="hand2", bd=0, padx=12, pady=5)
+# ---------------------------------------------------------------- small dialogs
+class AskDialog(ctk.CTkToplevel):
+    """Simple modern 'type something' dialog with a prefilled value."""
+
+    def __init__(self, parent, title, message, value="", multiline=False):
+        super().__init__(parent)
+        self.title(title)
+        self.resizable(False, False)
+        self.result = None
+        self.configure(fg_color=CARD)
+        f = parent.fonts
+        ctk.CTkLabel(self, text=message, font=f["body"], text_color=TEXT, justify="left",
+                     anchor="w", wraplength=440).pack(fill="x", padx=22, pady=(20, 10))
+        if multiline:
+            self.box = ctk.CTkTextbox(self, width=460, height=120, font=f["text"], wrap="word")
+            self.box.insert("1.0", value)
+        else:
+            self.box = ctk.CTkEntry(self, width=460, height=38, font=f["text"])
+            self.box.insert(0, value)
+            self.box.bind("<Return>", lambda e: self.ok())
+        self.box.pack(padx=22)
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=22, pady=18)
+        ctk.CTkButton(row, text="OK", width=110, height=36, font=f["button"], command=self.ok,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER).pack(side="right")
+        ctk.CTkButton(row, text="Cancel", width=90, height=36, font=f["body"], command=self.destroy,
+                      fg_color=SOFT, hover_color=SOFT_HOVER, text_color=TEXT).pack(side="right", padx=8)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.transient(parent)
+        self.after(150, self._focus)
+
+    def _focus(self):
+        try:
+            self.grab_set()
+            self.box.focus_set()
+            self.lift()
+        except tk.TclError:
+            pass
+
+    def ok(self):
+        if isinstance(self.box, ctk.CTkTextbox):
+            self.result = self.box.get("1.0", "end").strip()
+        else:
+            self.result = self.box.get().strip()
+        self.destroy()
+
+    @classmethod
+    def ask(cls, parent, title, message, value="", multiline=False):
+        d = cls(parent, title, message, value, multiline)
+        parent.wait_window(d)
+        return d.result
 
 
-def card(parent, step, title, hint):
-    outer = tk.Frame(parent, bg=CARD, highlightbackground="#e5e7eb", highlightthickness=1)
-    outer.pack(fill="x", padx=10, pady=7)
-    head = tk.Frame(outer, bg=CARD)
-    head.pack(fill="x", padx=16, pady=(12, 2))
-    tk.Label(head, text=f" {step} ", bg=ACCENT, fg="white", font=("Segoe UI", 12, "bold")).pack(side="left")
-    tk.Label(head, text=f"  {title}", bg=CARD, fg=TEXT, font=FONT_BIG).pack(side="left")
-    tk.Label(outer, text=hint, bg=CARD, fg=MUTED, font=("Segoe UI", 10), justify="left",
-             wraplength=470).pack(anchor="w", padx=16)
-    body = tk.Frame(outer, bg=CARD)
-    body.pack(fill="x", padx=16, pady=(8, 14))
-    return body
-
-
-# ------------------------------------------------------------------ mic recorder
-READ_ALOUD = ("The morning sun rose slowly over the quiet town. I grabbed a cup of coffee, "
-              "checked the weather, and decided it was a perfect day for a long walk. "
-              "Honestly, there's nothing better than fresh air and a good playlist. "
-              "Do you ever feel like the best ideas show up when you're not even trying?")
-REC_SR = 24000
-REC_MAX = 30
-
-
-class RecordDialog(tk.Toplevel):
-    """Small window: read the text out loud, press Start, then Stop, then Use this."""
+class RecordDialog(ctk.CTkToplevel):
+    """Read the text out loud: Start -> Stop -> Listen -> Use this."""
 
     def __init__(self, parent):
         super().__init__(parent)
         self.title("Record a voice")
-        self.configure(bg=CARD)
         self.resizable(False, False)
-        self.transient(parent)
+        self.configure(fg_color=CARD)
         self.result = None
         self.stream = None
         self.frames = []
         self.level = 0.0
-        self.seconds = 0.0
         self.recorded = None
+        f = parent.fonts
 
-        tk.Label(self, text="🎤  Record a voice", bg=CARD, fg=TEXT, font=FONT_BIG).pack(anchor="w", padx=20, pady=(16, 4))
-        tk.Label(self, text="Press Start, then read this out loud in a normal voice (about 15 seconds). "
-                            "A quiet room works best.", bg=CARD, fg=MUTED, font=("Segoe UI", 10),
-                 wraplength=520, justify="left").pack(anchor="w", padx=20)
-        tk.Label(self, text=READ_ALOUD, bg="#eef2ff", fg=TEXT, font=("Segoe UI", 13), wraplength=500,
-                 justify="left", padx=14, pady=12).pack(fill="x", padx=20, pady=10)
+        ctk.CTkLabel(self, text="🎤  Record a voice", font=f["h2"], text_color=TEXT,
+                     anchor="w").pack(fill="x", padx=24, pady=(20, 2))
+        ctk.CTkLabel(self, text="Press Start, then read this out loud in your normal voice (about 15 seconds). "
+                                "A quiet room works best.", font=f["small"], text_color=MUTED,
+                     wraplength=520, justify="left", anchor="w").pack(fill="x", padx=24)
+        box = ctk.CTkFrame(self, fg_color=DROP_BG, corner_radius=12)
+        box.pack(fill="x", padx=24, pady=14)
+        ctk.CTkLabel(box, text=READ_ALOUD, font=f["read"], text_color=TEXT, wraplength=500,
+                     justify="left", anchor="w").pack(fill="x", padx=16, pady=14)
 
-        self.timer = tk.Label(self, text="0.0 s", bg=CARD, fg=TEXT, font=("Segoe UI", 18, "bold"))
+        self.timer = ctk.CTkLabel(self, text="0.0 s", font=f["h1"], text_color=TEXT)
         self.timer.pack()
-        self.meter = ttk.Progressbar(self, style="green.Horizontal.TProgressbar", maximum=1.0, length=480)
-        self.meter.pack(pady=(4, 2))
-        self.hint = tk.Label(self, text="Mic level (should bounce while you talk)", bg=CARD, fg=MUTED,
-                             font=("Segoe UI", 9))
+        self.meter = ctk.CTkProgressBar(self, width=480, height=10, progress_color=GREEN)
+        self.meter.set(0)
+        self.meter.pack(pady=(6, 2))
+        self.hint = ctk.CTkLabel(self, text="Mic level — it should bounce while you talk", font=f["small"],
+                                 text_color=MUTED)
         self.hint.pack()
 
-        row = tk.Frame(self, bg=CARD)
-        row.pack(pady=14)
-        self.rec_btn = big_button(row, "●  Start recording", self.toggle, color="#dc2626", hover="#b91c1c")
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(pady=18)
+        self.rec_btn = ctk.CTkButton(row, text="●  Start recording", width=170, height=40, font=f["button"],
+                                     fg_color=RED, hover_color=RED_HOVER, command=self.toggle)
         self.rec_btn.pack(side="left", padx=4)
-        self.listen_btn = small_button(row, "▶ Listen", self.listen)
+        self.listen_btn = ctk.CTkButton(row, text="▶  Listen", width=100, height=40, font=f["body"],
+                                        fg_color=SOFT, hover_color=SOFT_HOVER, text_color=TEXT,
+                                        command=self.listen, state="disabled")
         self.listen_btn.pack(side="left", padx=4)
-        self.use_btn = big_button(row, "✓  Use this", self.use, color=GREEN, hover="#15803d")
+        self.use_btn = ctk.CTkButton(row, text="✓  Use this", width=120, height=40, font=f["button"],
+                                     fg_color=GREEN, hover_color=GREEN_HOVER, command=self.use,
+                                     state="disabled")
         self.use_btn.pack(side="left", padx=4)
-        small_button(row, "Cancel", self.cancel).pack(side="left", padx=4)
-        self.listen_btn.config(state="disabled")
-        self.use_btn.config(state="disabled")
+        ctk.CTkButton(row, text="Cancel", width=80, height=40, font=f["body"], fg_color="transparent",
+                      hover_color=SOFT_HOVER, text_color=MUTED, command=self.cancel).pack(side="left", padx=4)
 
         self.protocol("WM_DELETE_WINDOW", self.cancel)
-        self.grab_set()
+        self.transient(parent)
+        self.after(150, self._grab)
 
-    def _callback(self, indata, frames, time_info, status):  # runs on audio thread
+    def _grab(self):
+        try:
+            self.grab_set()
+            self.lift()
+        except tk.TclError:
+            pass
+
+    def _callback(self, indata, frames, time_info, status):  # audio thread
         self.frames.append(indata.copy())
         self.level = float(np.abs(indata).max()) if len(indata) else 0.0
 
@@ -171,23 +197,22 @@ class RecordDialog(tk.Toplevel):
             self.stream.start()
         except Exception as e:  # noqa: BLE001
             self.stream = None
-            messagebox.showerror("Microphone", f"Couldn't use your microphone.\n\nCheck it's plugged in and that "
-                                 f"Windows lets apps use the mic (Settings > Privacy > Microphone).\n\n{e}",
-                                 parent=self)
+            messagebox.showerror("Microphone", "Couldn't use your microphone.\n\nCheck it's plugged in and that "
+                                 "Windows lets apps use the mic (Settings > Privacy > Microphone).\n\n"
+                                 f"{e}", parent=self)
             return
-        self.rec_btn.base = "#374151"
-        self.rec_btn.config(text="■  Stop", bg="#374151")
-        self.listen_btn.config(state="disabled")
-        self.use_btn.config(state="disabled")
+        self.rec_btn.configure(text="■  Stop", fg_color=("#374151", "#4b5563"), hover_color=("#1f2937", "#374151"))
+        self.listen_btn.configure(state="disabled")
+        self.use_btn.configure(state="disabled")
         self._tick()
 
     def _tick(self):
         if self.stream is None:
             return
-        self.seconds = sum(len(f) for f in self.frames) / REC_SR
-        self.timer.config(text=f"{self.seconds:.1f} s", fg=GREEN if self.seconds >= 10 else TEXT)
-        self.meter.config(value=min(self.level * 2.5, 1.0))
-        if self.seconds >= REC_MAX:
+        secs = sum(len(f) for f in self.frames) / REC_SR
+        self.timer.configure(text=f"{secs:.1f} s", text_color=OK_TEXT if secs >= 10 else TEXT)
+        self.meter.set(min(self.level * 2.5, 1.0))
+        if secs >= REC_MAX:
             self.stop()
             return
         self.after(100, self._tick)
@@ -200,9 +225,8 @@ class RecordDialog(tk.Toplevel):
             except Exception:  # noqa: BLE001
                 pass
             self.stream = None
-        self.rec_btn.base = "#dc2626"
-        self.rec_btn.config(text="●  Record again", bg="#dc2626")
-        self.meter.config(value=0)
+        self.rec_btn.configure(text="●  Record again", fg_color=RED, hover_color=RED_HOVER)
+        self.meter.set(0)
         if not self.frames:
             return
         import soundfile as sf
@@ -210,14 +234,16 @@ class RecordDialog(tk.Toplevel):
         self.recorded = TEMP_DIR / "recording.wav"
         sf.write(self.recorded, data, REC_SR)
         secs = len(data) / REC_SR
-        self.listen_btn.config(state="normal")
-        self.use_btn.config(state="normal")
+        self.listen_btn.configure(state="normal")
+        self.use_btn.configure(state="normal")
         if float(np.abs(data).max()) < 0.02:
-            self.hint.config(text="⚠ That was almost silent — is the right mic selected in Windows?", fg="#b45309")
+            self.hint.configure(text="⚠ That was almost silent — is the right mic selected in Windows?",
+                                text_color=WARN_TEXT)
         elif secs < 6:
-            self.hint.config(text="⚠ A bit short — 10–20 seconds sounds better. You can record again.", fg="#b45309")
+            self.hint.configure(text="⚠ A bit short — 10–20 seconds sounds better. You can record again.",
+                                text_color=WARN_TEXT)
         else:
-            self.hint.config(text="👍 Sounds good! Click Listen to check, then Use this.", fg=GREEN)
+            self.hint.configure(text="👍 Sounds good! Click Listen to check, then Use this.", text_color=OK_TEXT)
 
     def listen(self):
         if self.recorded:
@@ -234,184 +260,320 @@ class RecordDialog(tk.Toplevel):
         self.destroy()
 
 
-# ------------------------------------------------------------------ app
-class App:
-    def __init__(self, root):
-        self.root = root
+# ---------------------------------------------------------------- main window
+_BASE = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
+
+
+class MainWindow(*_BASE):
+    def __init__(self):
+        super().__init__()
+        self.dnd = False
+        if TkinterDnD:
+            try:
+                self.TkdndVersion = TkinterDnD._require(self)
+                self.dnd = True
+            except Exception as e:  # noqa: BLE001
+                print(f"[dnd] drag & drop unavailable: {e}")
+
         self.engine = Engine()
         self.events = queue.Queue()
         self.busy = False
         self.stop_flag = False
+        self.take = None
         self.last_output = None
         self.last_name = "speech"
-        self.take = None
-
-        root.title(f"Mynah  v{updater.local_version()}")
-        root.configure(bg=BG)
-        root.geometry("1140x800")
-        root.minsize(1000, 740)
-
-        style = ttk.Style()
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure("TCombobox", padding=6)
-        style.configure("green.Horizontal.TProgressbar", troughcolor="#e5e7eb",
-                        background=GREEN, bordercolor="#e5e7eb", lightcolor=GREEN, darkcolor=GREEN)
-
-        tk.Label(root, text="🐦  Mynah", bg=BG, fg=TEXT, font=FONT_TITLE).pack(anchor="w", padx=20, pady=(16, 0))
-        sub = tk.Frame(root, bg=BG)
-        sub.pack(fill="x", padx=20)
-        tk.Label(sub, text="Make any voice say anything. Everything stays on your computer.",
-                 bg=BG, fg=MUTED, font=FONT).pack(side="left")
-        self.check_link = tk.Label(sub, text="Check for updates", bg=BG, fg=ACCENT, cursor="hand2",
-                                   font=("Segoe UI", 10, "underline"))
-        self.check_link.pack(side="right")
-        self.check_link.bind("<Button-1>", lambda e: self.check_updates(manual=True))
-
-        # update banner (hidden until an update is found)
-        self.update_bar = tk.Frame(root, bg="#fef3c7", highlightbackground="#f59e0b", highlightthickness=1)
-        self.update_label = tk.Label(self.update_bar, text="", bg="#fef3c7", fg="#92400e", font=FONT)
-        self.update_label.pack(side="left", padx=12, pady=8)
-        self.update_btn = big_button(self.update_bar, "⬇  Update now", self.do_update, color="#d97706",
-                                     hover="#b45309", font=("Segoe UI", 10, "bold"), pady=4)
-        self.update_btn.pack(side="right", padx=10, pady=6)
         self.update_info = None
+        self._last_drop = (0.0, "")
+        self.line_rows = []
 
-        body = tk.Frame(root, bg=BG)
-        body.pack(fill="both", expand=True, padx=10, pady=(4, 10))
-        left = tk.Frame(body, bg=BG)
-        left.pack(side="left", fill="both", expand=True)
-        right = tk.Frame(body, bg=BG, width=470)
-        right.pack(side="left", fill="both", expand=True)
+        self.title(f"Mynah  v{updater.local_version()}")
+        self.geometry("1220x820")
+        self.minsize(1060, 720)
+        self.configure(fg_color=BG)
 
-        # ---- step 1: voice
-        b1 = card(left, 1, "Choose a voice",
-                  "No voice yet? Click “Record” and read a few lines into your mic, or “From files” to use "
-                  "audio of one person talking. Long videos or podcasts are fine — Mynah picks the clearest part.")
-        row = tk.Frame(b1, bg=CARD)
-        row.pack(fill="x")
-        self.voice_var = tk.StringVar()
-        self.voice_box = ttk.Combobox(row, textvariable=self.voice_var, state="readonly",
-                                      font=FONT, width=14)
-        self.voice_box.pack(side="left", padx=(0, 8))
-        self.rec_btn = big_button(row, "🎤 Record", self.record_voice, color=GREEN, hover="#15803d",
-                                  font=("Segoe UI", 11, "bold"))
-        self.rec_btn.pack(side="left", padx=(0, 6))
-        self.new_btn = big_button(row, "📁 From files", self.new_voice, color=GREEN, hover="#15803d",
-                                  font=("Segoe UI", 11, "bold"))
-        self.new_btn.pack(side="left", padx=(0, 8))
-        small_button(row, "▶ Hear it", self.hear_voice).pack(side="left", padx=(0, 6))
-        small_button(row, "🗑", self.delete_voice).pack(side="left")
-        self.clean_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(b1, text="🧹 Clean up background noise in new voices (recommended)", variable=self.clean_var,
-                       bg=CARD, fg=TEXT, activebackground=CARD, font=FONT, anchor="w").pack(fill="x", pady=(8, 0))
+        fam = "Segoe UI" if sys.platform.startswith("win") else "Helvetica"
+        self.fonts = {
+            "title": ctk.CTkFont(family=fam, size=26, weight="bold"),
+            "h1": ctk.CTkFont(family=fam, size=22, weight="bold"),
+            "h2": ctk.CTkFont(family=fam, size=16, weight="bold"),
+            "body": ctk.CTkFont(family=fam, size=13),
+            "small": ctk.CTkFont(family=fam, size=12),
+            "button": ctk.CTkFont(family=fam, size=13, weight="bold"),
+            "speak": ctk.CTkFont(family=fam, size=20, weight="bold"),
+            "text": ctk.CTkFont(family=fam, size=14),
+            "read": ctk.CTkFont(family=fam, size=15),
+            "line": ctk.CTkFont(family=fam, size=12),
+        }
 
-        # ---- step 2: text
-        b2 = card(left, 2, "Type what it should say",
-                  "Any length. Want a conversation? Start lines with a voice name in brackets, like "
-                  "[Mike] Hi there!  — the “Add speaker” button types it for you.")
-        self.text = tk.Text(b2, height=7, font=("Segoe UI", 12), wrap="word", relief="solid", bd=1,
-                            highlightthickness=0, padx=8, pady=6)
-        self.text.pack(fill="x")
-        self.text.insert("1.0", "Hello! This is my cloned voice. Pretty cool, right?")
-        srow = tk.Frame(b2, bg=CARD)
-        srow.pack(fill="x", pady=(8, 0))
-        tk.Label(srow, text="Speaking style:", bg=CARD, fg=TEXT, font=FONT).pack(side="left")
-        self.style_var = tk.StringVar(value="Normal")
-        ttk.Combobox(srow, textvariable=self.style_var, values=list(STYLES), state="readonly",
-                     font=FONT, width=16).pack(side="left", padx=8)
-        small_button(srow, "👥 Add speaker", self.add_speaker).pack(side="right")
+        self._build_header()
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+        body.grid_columnconfigure(0, weight=3, uniform="col")
+        body.grid_columnconfigure(1, weight=2, uniform="col")
+        body.grid_rowconfigure(0, weight=1)
+        left = ctk.CTkFrame(body, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        right = ctk.CTkFrame(body, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
-        # ---- step 3: speak
-        b3 = card(left, 3, "Press Speak", "The result plays automatically and is saved for you.")
-        self.speak_btn = big_button(b3, "🔊   SPEAK", self.speak, font=("Segoe UI", 16, "bold"), pady=12)
-        self.speak_btn.pack(fill="x")
-        self.progress = ttk.Progressbar(b3, style="green.Horizontal.TProgressbar", mode="determinate")
-        self.progress.pack(fill="x", pady=(10, 4))
-        self.status = tk.Label(b3, text="", bg=CARD, fg=MUTED, font=FONT, anchor="w", justify="left",
-                               wraplength=480)
-        self.status.pack(fill="x")
-        out_row = tk.Frame(b3, bg=CARD)
-        out_row.pack(fill="x", pady=(8, 0))
-        self.play_btn = small_button(out_row, "▶ Play again", self.play_last)
-        self.play_btn.pack(side="left", padx=(0, 6))
-        small_button(out_row, "■ Stop", stop_audio).pack(side="left", padx=(0, 6))
-        self.save_btn = small_button(out_row, "💾 Save as…", self.save_as)
-        self.save_btn.pack(side="left", padx=(0, 6))
-        small_button(out_row, "📂 Open folder", lambda: open_folder(OUTPUT_DIR)).pack(side="left")
-        tk.Label(out_row, text="File type:", bg=CARD, fg=TEXT, font=FONT).pack(side="left", padx=(14, 4))
-        self.fmt_var = tk.StringVar(value="MP3")
-        ttk.Combobox(out_row, textvariable=self.fmt_var, values=["MP3", "WAV"], state="readonly",
-                     font=FONT, width=5).pack(side="left")
-
-        # ---- sound
-        b4 = card(right, "♪", "Sound", "Change these any time — “Apply to last result” updates it "
-                                         "without making the voice again.")
-        g = tk.Frame(b4, bg=CARD)
-        g.pack(fill="x")
-        tk.Label(g, text="Effect:", bg=CARD, fg=TEXT, font=FONT).grid(row=0, column=0, sticky="w")
-        self.preset_var = tk.StringVar(value="Natural")
-        ttk.Combobox(g, textvariable=self.preset_var, values=audiofx.PRESETS, state="readonly",
-                     font=FONT, width=14).grid(row=0, column=1, sticky="w", padx=8, pady=3)
-        tk.Label(g, text="Speed:", bg=CARD, fg=TEXT, font=FONT).grid(row=1, column=0, sticky="w")
-        self.speed_var = tk.DoubleVar(value=1.0)
-        tk.Scale(g, variable=self.speed_var, from_=0.75, to=1.25, resolution=0.05, orient="horizontal",
-                 length=260, bg=CARD, highlightthickness=0, troughcolor="#e5e7eb", font=("Segoe UI", 9)
-                 ).grid(row=1, column=1, sticky="w", padx=8)
-        tk.Label(g, text="slower ← → faster", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).grid(row=1, column=2, sticky="w")
-        tk.Label(g, text="Pitch:", bg=CARD, fg=TEXT, font=FONT).grid(row=2, column=0, sticky="w")
-        self.pitch_var = tk.DoubleVar(value=0.0)
-        tk.Scale(g, variable=self.pitch_var, from_=-6, to=6, resolution=0.5, orient="horizontal",
-                 length=260, bg=CARD, highlightthickness=0, troughcolor="#e5e7eb", font=("Segoe UI", 9)
-                 ).grid(row=2, column=1, sticky="w", padx=8)
-        tk.Label(g, text="deeper ← → higher", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).grid(row=2, column=2, sticky="w")
-        self.enh_var = tk.BooleanVar(value=False)
-        enh_kind = "AI" if audiofx.ai_enhance_available() else "built-in"
-        tk.Checkbutton(b4, text=f"✨ Enhance — clearer, fuller sound ({enh_kind})", variable=self.enh_var,
-                       bg=CARD, fg=TEXT, activebackground=CARD, font=FONT, anchor="w").pack(fill="x", pady=(6, 0))
-        self.loud_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(b4, text="📺 YouTube loudness — even volume, never too quiet or distorted",
-                       variable=self.loud_var, bg=CARD, fg=TEXT, activebackground=CARD, font=FONT,
-                       anchor="w").pack(fill="x")
-        frow = tk.Frame(b4, bg=CARD)
-        frow.pack(fill="x", pady=(8, 0))
-        big_button(frow, "🔄 Apply to last result", self.apply_fx, font=("Segoe UI", 10, "bold"),
-                   pady=4).pack(side="left")
-        small_button(frow, "Reset", self.reset_fx).pack(side="left", padx=8)
-
-        # ---- lines
-        b5 = card(right, "✎", "Fix a line", "Something sound off? Click the line, then Redo (every try is "
-                                             "a bit different) or Change words.")
-        lf = tk.Frame(b5, bg=CARD)
-        lf.pack(fill="both", expand=True)
-        self.lines_box = tk.Listbox(lf, height=9, font=("Segoe UI", 10), activestyle="none", relief="solid",
-                                    bd=1, highlightthickness=0, selectbackground=ACCENT, exportselection=False)
-        sb = ttk.Scrollbar(lf, orient="vertical", command=self.lines_box.yview)
-        self.lines_box.config(yscrollcommand=sb.set)
-        self.lines_box.pack(side="left", fill="both", expand=True)
-        sb.pack(side="left", fill="y")
-        self.lines_box.insert("end", "  (your lines show up here after you press SPEAK)")
-        self.lines_box.bind("<Double-Button-1>", lambda e: self.play_line())
-        lrow = tk.Frame(b5, bg=CARD)
-        lrow.pack(fill="x", pady=(8, 0))
-        small_button(lrow, "▶ Play line", self.play_line).pack(side="left", padx=(0, 6))
-        big_button(lrow, "↻ Redo line", self.redo_line, color=GREEN, hover="#15803d",
-                   font=("Segoe UI", 10, "bold"), pady=4).pack(side="left", padx=(0, 6))
-        small_button(lrow, "✎ Change words", self.edit_line).pack(side="left")
+        self._build_voice(left)
+        self._build_text(left)
+        self._build_speak(left)
+        self._build_sound(right)
+        self._build_lines(right)
+        self._setup_dnd()
 
         self.refresh_voices()
-        self.set_busy(True, "Starting the voice engine… (the very first time it downloads a few GB — "
-                            "this can take a while, just leave it open)")
-        self.progress.config(mode="indeterminate")
-        self.progress.start(12)
+        self.set_busy(True, "Starting the voice engine… The very first time it downloads a few GB — "
+                            "just leave it open.")
+        self.progress.configure(mode="indeterminate")
+        self.progress.start()
         self.run_bg(self._load_engine)
-        root.after(100, self.poll)
-        root.after(1500, self.check_updates)
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(100, self.poll)
+        self.after(1500, self.check_updates)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
 
-    # ------------------------------------------------------------ helpers
+    # ============================================================ layout helpers
+    def card(self, parent, icon, title, hint=None, expand=False):
+        outer = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=16, border_width=1, border_color=CARD_BORDER)
+        outer.pack(fill="both" if expand else "x", expand=expand, pady=6)
+        head = ctk.CTkFrame(outer, fg_color="transparent")
+        head.pack(fill="x", padx=18, pady=(14, 0))
+        badge = ctk.CTkLabel(head, text=icon, width=30, height=30, corner_radius=15, fg_color=ACCENT,
+                             text_color="white", font=self.fonts["button"])
+        badge.pack(side="left")
+        ctk.CTkLabel(head, text=title, font=self.fonts["h2"], text_color=TEXT).pack(side="left", padx=10)
+        if hint:
+            ctk.CTkLabel(outer, text=hint, font=self.fonts["small"], text_color=MUTED, justify="left",
+                         anchor="w", wraplength=560).pack(fill="x", padx=18, pady=(4, 0))
+        body = ctk.CTkFrame(outer, fg_color="transparent")
+        body.pack(fill="both", expand=expand, padx=18, pady=(10, 16))
+        return body
+
+    def soft_button(self, parent, text, command, width=110, **kw):
+        return ctk.CTkButton(parent, text=text, command=command, width=width, height=34,
+                             font=self.fonts["body"], fg_color=SOFT, hover_color=SOFT_HOVER,
+                             text_color=TEXT, corner_radius=10, **kw)
+
+    def main_button(self, parent, text, command, color=ACCENT, hover=ACCENT_HOVER, height=36, width=140, font=None):
+        return ctk.CTkButton(parent, text=text, command=command, height=height, width=width,
+                             font=font or self.fonts["button"], fg_color=color, hover_color=hover,
+                             text_color="white", corner_radius=10)
+
+    # ============================================================ header
+    def _build_header(self):
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=24, pady=(16, 0))
+        ctk.CTkLabel(top, text="🐦  Mynah", font=self.fonts["title"], text_color=TEXT).pack(side="left")
+        ctk.CTkLabel(top, text="   Make any voice say anything — everything stays on your PC.",
+                     font=self.fonts["body"], text_color=MUTED).pack(side="left", pady=(6, 0))
+        self.theme_var = tk.StringVar(value="System")
+        ctk.CTkSegmentedButton(top, values=["Light", "Dark", "System"], variable=self.theme_var,
+                               command=lambda v: ctk.set_appearance_mode(v.lower()),
+                               font=self.fonts["small"]).pack(side="right")
+        self.check_btn = ctk.CTkButton(top, text="Check for updates", width=140, height=30, fg_color="transparent",
+                                       hover_color=SOFT_HOVER, text_color=ACCENT, font=self.fonts["small"],
+                                       command=lambda: self.check_updates(manual=True))
+        self.check_btn.pack(side="right", padx=10)
+
+        self.header_anchor = top
+        self.update_bar = ctk.CTkFrame(self, fg_color=WARN_BG, corner_radius=12)
+        self.update_label = ctk.CTkLabel(self.update_bar, text="", font=self.fonts["body"], text_color=WARN_TEXT)
+        self.update_label.pack(side="left", padx=16, pady=10)
+        self.update_btn = self.main_button(self.update_bar, "⬇  Update now", self.do_update,
+                                           color=("#d97706", "#b45309"), hover=("#b45309", "#92400e"), height=32)
+        self.update_btn.pack(side="right", padx=12, pady=8)
+
+    # ============================================================ 1. voice
+    def _build_voice(self, parent):
+        b = self.card(parent, "1", "Choose a voice")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x")
+        self.voice_var = tk.StringVar()
+        self.voice_menu = ctk.CTkOptionMenu(row, variable=self.voice_var, values=["(no voices yet)"], width=220,
+                                            height=36, font=self.fonts["body"], dropdown_font=self.fonts["body"],
+                                            fg_color=SOFT, button_color=SOFT_HOVER, button_hover_color=DROP_BORDER,
+                                            text_color=TEXT, dynamic_resizing=False)
+        self.voice_menu.pack(side="left")
+        self.soft_button(row, "▶  Hear it", self.hear_voice, width=100).pack(side="left", padx=8)
+        self.soft_button(row, "🗑", self.delete_voice, width=40).pack(side="left")
+
+        self.drop_zone = ctk.CTkFrame(b, fg_color=DROP_BG, border_color=DROP_BORDER, border_width=2,
+                                      corner_radius=14)
+        self.drop_zone.pack(fill="x", pady=(12, 0))
+        self.drop_title = ctk.CTkLabel(self.drop_zone, text="🎵  Drop audio files here to make a new voice",
+                                       font=self.fonts["h2"], text_color=TEXT)
+        self.drop_title.pack(pady=(14, 2))
+        self.drop_sub = ctk.CTkLabel(self.drop_zone, text="One person talking · 10–20 seconds is perfect · "
+                                                          "long videos or podcasts are fine too",
+                                     font=self.fonts["small"], text_color=MUTED)
+        self.drop_sub.pack()
+        btns = ctk.CTkFrame(self.drop_zone, fg_color="transparent")
+        btns.pack(pady=(10, 14))
+        self.rec_btn = self.main_button(btns, "🎤  Record", self.record_voice, color=GREEN, hover=GREEN_HOVER,
+                                        width=130)
+        self.rec_btn.pack(side="left", padx=5)
+        self.files_btn = self.main_button(btns, "📁  Browse files", self.new_voice, width=150)
+        self.files_btn.pack(side="left", padx=5)
+        if not self.dnd:
+            self.drop_title.configure(text="🎵  Make a new voice")
+
+        self.clean_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(b, text="🧹  Clean up background noise (recommended)", variable=self.clean_var,
+                        font=self.fonts["body"], text_color=TEXT).pack(anchor="w", pady=(10, 0))
+
+    # ============================================================ 2. text
+    def _build_text(self, parent):
+        hint = "Any length. For a conversation start lines with a name in brackets: [Mike] Hi there!"
+        if self.dnd:
+            hint += "  You can also drop a .txt file here."
+        b = self.card(parent, "2", "What should it say?", hint)
+        self.text = ctk.CTkTextbox(b, height=150, font=self.fonts["text"], wrap="word", corner_radius=10,
+                                   border_width=1, border_color=CARD_BORDER)
+        self.text.pack(fill="x")
+        self.text.insert("1.0", "Hello! This is my cloned voice. Pretty cool, right?")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(row, text="Style", font=self.fonts["body"], text_color=MUTED).pack(side="left")
+        self.style_var = tk.StringVar(value="Normal")
+        ctk.CTkSegmentedButton(row, values=list(STYLES), variable=self.style_var,
+                               font=self.fonts["small"]).pack(side="left", padx=10)
+        self.soft_button(row, "👥  Add speaker", self.add_speaker, width=130).pack(side="right")
+
+    # ============================================================ 3. speak
+    def _build_speak(self, parent):
+        b = self.card(parent, "3", "Speak")
+        self.speak_btn = ctk.CTkButton(b, text="🔊   SPEAK", height=56, corner_radius=14, font=self.fonts["speak"],
+                                       fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.speak)
+        self.speak_btn.pack(fill="x")
+        self.progress = ctk.CTkProgressBar(b, height=8, progress_color=GREEN, mode="determinate")
+        self.progress.set(0)
+        self.progress.pack(fill="x", pady=(12, 6))
+        self.status = ctk.CTkLabel(b, text="", font=self.fonts["body"], text_color=MUTED, anchor="w",
+                                   justify="left", wraplength=620)
+        self.status.pack(fill="x")
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        self.soft_button(row, "▶  Play", self.play_last, width=80).pack(side="left")
+        self.soft_button(row, "■  Stop", stop_audio, width=80).pack(side="left", padx=6)
+        self.soft_button(row, "💾  Save as…", self.save_as, width=110).pack(side="left")
+        self.soft_button(row, "📂  Folder", lambda: open_folder(OUTPUT_DIR), width=100).pack(side="left", padx=6)
+        self.fmt_var = tk.StringVar(value="MP3")
+        ctk.CTkSegmentedButton(row, values=["MP3", "WAV"], variable=self.fmt_var,
+                               font=self.fonts["small"]).pack(side="right")
+
+    # ============================================================ sound
+    def _build_sound(self, parent):
+        b = self.card(parent, "♪", "Sound", "Change these any time, then “Apply to last result”.")
+        g = ctk.CTkFrame(b, fg_color="transparent")
+        g.pack(fill="x")
+        g.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(g, text="Effect", font=self.fonts["body"], text_color=TEXT).grid(row=0, column=0, sticky="w")
+        self.preset_var = tk.StringVar(value="Natural")
+        ctk.CTkOptionMenu(g, variable=self.preset_var, values=audiofx.PRESETS, height=32,
+                          font=self.fonts["body"], dropdown_font=self.fonts["body"], fg_color=SOFT,
+                          button_color=SOFT_HOVER, button_hover_color=DROP_BORDER, text_color=TEXT
+                          ).grid(row=0, column=1, columnspan=2, sticky="ew", padx=(12, 0), pady=4)
+
+        self.speed_var = tk.DoubleVar(value=1.0)
+        self.pitch_var = tk.DoubleVar(value=0.0)
+        self.speed_lbl = ctk.CTkLabel(g, text="1.00×", width=56, font=self.fonts["small"], text_color=MUTED)
+        self.pitch_lbl = ctk.CTkLabel(g, text="0", width=56, font=self.fonts["small"], text_color=MUTED)
+        ctk.CTkLabel(g, text="Speed", font=self.fonts["body"], text_color=TEXT).grid(row=1, column=0, sticky="w")
+        ctk.CTkSlider(g, from_=0.75, to=1.25, number_of_steps=10, variable=self.speed_var,
+                      command=lambda v: self.speed_lbl.configure(text=f"{float(v):.2f}×")
+                      ).grid(row=1, column=1, sticky="ew", padx=(12, 6), pady=8)
+        self.speed_lbl.grid(row=1, column=2)
+        ctk.CTkLabel(g, text="Pitch", font=self.fonts["body"], text_color=TEXT).grid(row=2, column=0, sticky="w")
+        ctk.CTkSlider(g, from_=-6, to=6, number_of_steps=24, variable=self.pitch_var,
+                      command=lambda v: self.pitch_lbl.configure(text=f"{float(v):+.1f}".replace("+0.0", "0"))
+                      ).grid(row=2, column=1, sticky="ew", padx=(12, 6), pady=8)
+        self.pitch_lbl.grid(row=2, column=2)
+
+        self.enh_var = tk.BooleanVar(value=False)
+        kind = "AI" if audiofx.ai_enhance_available() else "built-in"
+        ctk.CTkSwitch(b, text=f"✨  Enhance — clearer, fuller sound ({kind})", variable=self.enh_var,
+                      onvalue=True, offvalue=False, font=self.fonts["body"], text_color=TEXT,
+                      progress_color=GREEN).pack(anchor="w", pady=(8, 4))
+        self.loud_var = tk.BooleanVar(value=True)
+        ctk.CTkSwitch(b, text="📺  YouTube loudness — even, never distorted", variable=self.loud_var,
+                      onvalue=True, offvalue=False, font=self.fonts["body"], text_color=TEXT,
+                      progress_color=GREEN).pack(anchor="w", pady=4)
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        self.main_button(row, "🔄  Apply to last result", self.apply_fx, width=200).pack(side="left")
+        self.soft_button(row, "Reset", self.reset_fx, width=70).pack(side="left", padx=8)
+
+    # ============================================================ lines
+    def _build_lines(self, parent):
+        b = self.card(parent, "✎", "Fix a line",
+                      "Something sound off? ▶ hear the line, ↻ redo it (every try is a bit different), "
+                      "or ✎ change the words.", expand=True)
+        self.lines_frame = ctk.CTkScrollableFrame(b, fg_color=SOFT, corner_radius=12)
+        self.lines_frame.pack(fill="both", expand=True)
+        self.lines_empty = ctk.CTkLabel(self.lines_frame, text="Your lines show up here after you press SPEAK.",
+                                        font=self.fonts["small"], text_color=MUTED)
+        self.lines_empty.pack(pady=30)
+
+    # ============================================================ drag & drop
+    def _setup_dnd(self):
+        if not self.dnd:
+            return
+        targets = [self, self.drop_zone, self.drop_title, self.drop_sub, self.text]
+        inner = getattr(self.text, "_textbox", None)
+        if inner is not None:
+            targets.append(inner)
+        for w in targets:
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", self.on_drop)
+                w.dnd_bind("<<DropEnter>>", self.on_drag_enter)
+                w.dnd_bind("<<DropLeave>>", self.on_drag_leave)
+            except Exception as e:  # noqa: BLE001
+                print(f"[dnd] couldn't register {w}: {e}")
+
+    def on_drag_enter(self, event):
+        self.drop_zone.configure(fg_color=DROP_ACTIVE, border_color=ACCENT)
+        self.drop_title.configure(text="📥  Let go to use these files")
+        return event.action
+
+    def on_drag_leave(self, event):
+        self.drop_zone.configure(fg_color=DROP_BG, border_color=DROP_BORDER)
+        self.drop_title.configure(text="🎵  Drop audio files here to make a new voice")
+        return event.action
+
+    def on_drop(self, event):
+        self.on_drag_leave(event)
+        now = time.time()
+        if event.data == self._last_drop[1] and now - self._last_drop[0] < 1.0:
+            return event.action  # same drop reported by a parent widget too
+        self._last_drop = (now, event.data)
+        paths = [Path(p) for p in split_drop(self, event.data)]
+        audio = [str(p) for p in paths if p.suffix.lower() in AUDIO_TYPES]
+        texts = [p for p in paths if p.suffix.lower() in TEXT_TYPES]
+        if audio:
+            if self.busy:
+                messagebox.showinfo("Mynah", "Wait until it's finished, then drop the files again.")
+            else:
+                self.after(50, lambda: self._name_and_make(audio, Path(audio[0]).stem.replace("_", " ")[:30]))
+        elif texts:
+            try:
+                content = "\n\n".join(p.read_text(encoding="utf-8", errors="replace") for p in texts)
+            except OSError as e:
+                messagebox.showerror("Mynah", f"Couldn't read that file.\n\n{e}")
+                return event.action
+            if texts[0].suffix.lower() == ".srt":
+                content = re.sub(r"^\d+\s*$|^\d\d:\d\d:\d\d[,.]\d+ --> .*$", "", content, flags=re.M)
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", re.sub(r"\n{3,}", "\n\n", content).strip())
+            self.set_status(f"📄 Loaded text from {texts[0].name}", OK_TEXT)
+        else:
+            messagebox.showinfo("Mynah", "Drop audio files (wav, mp3, m4a…) to make a voice, "
+                                         "or a .txt file to load text.")
+        return event.action
+
+    # ============================================================ helpers
     def run_bg(self, fn, *args):
         def wrapper():
             try:
@@ -428,64 +590,75 @@ class App:
                 getattr(self, f"on_{kind}")(payload)
         except queue.Empty:
             pass
-        self.root.after(100, self.poll)
+        self.after(100, self.poll)
+
+    def set_status(self, msg, color=MUTED):
+        self.status.configure(text=msg, text_color=color)
+
+    def stop_spinner(self, value=0.0):
+        self.progress.stop()
+        self.progress.configure(mode="determinate")
+        self.progress.set(value)
+
+    def start_spinner(self):
+        self.progress.configure(mode="indeterminate")
+        self.progress.start()
 
     def set_busy(self, busy, msg=None, stoppable=False):
         self.busy = busy
-        self.new_btn.config(state="disabled" if busy else "normal")
-        self.rec_btn.config(state="disabled" if busy else "normal")
+        state = "disabled" if busy else "normal"
+        self.rec_btn.configure(state=state)
+        self.files_btn.configure(state=state)
         if busy and stoppable:
-            self.speak_btn.base = "#dc2626"
-            self.speak_btn.config(state="normal", text="✖   STOP", bg="#dc2626", command=self.request_stop)
+            self.speak_btn.configure(state="normal", text="✖   STOP", fg_color=RED, hover_color=RED_HOVER,
+                                     command=self.request_stop)
         elif busy:
-            self.speak_btn.base = "#9ca3af"
-            self.speak_btn.config(state="disabled", text="⏳  Please wait…", bg="#9ca3af")
+            self.speak_btn.configure(state="disabled", text="⏳   Please wait…")
         else:
-            self.speak_btn.base = ACCENT
-            self.speak_btn.config(state="normal", text="🔊   SPEAK", bg=ACCENT, command=self.speak)
+            self.speak_btn.configure(state="normal", text="🔊   SPEAK", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                     command=self.speak)
         if msg is not None:
-            self.status.config(text=msg, fg=MUTED)
+            self.set_status(msg)
 
     def refresh_voices(self, select=None):
         voices = Engine.list_voices()
-        self.voice_box.config(values=voices)
+        self.voice_menu.configure(values=voices or ["(no voices yet)"])
         if select and select in voices:
             self.voice_var.set(select)
         elif self.voice_var.get() not in voices:
-            self.voice_var.set(voices[0] if voices else "")
-        if not voices:
-            self.voice_box.set("(no voices yet)")
+            self.voice_var.set(voices[0] if voices else "(no voices yet)")
 
-    # ------------------------------------------------------------ engine load
+    # ============================================================ engine
     def _load_engine(self):
         try:
             device = self.engine.load()
         except ImportError as e:
-            raise RuntimeError(f"Setup isn't finished ({e}).\n\nClose this window and double-click "
-                               "setup.bat, then start Mynah again.") from e
+            raise RuntimeError(f"Setup isn't finished ({e}).\n\nClose Mynah, double-click setup.bat, "
+                               "then start Mynah again.") from e
         self.events.put(("loaded", device))
 
     def on_loaded(self, device):
-        self.progress.stop()
-        self.progress.config(mode="determinate", value=0)
+        self.stop_spinner()
         self.set_busy(False)
         if device == "cuda":
-            self.status.config(text="✅ Ready! (using your graphics card)", fg=GREEN)
+            self.set_status("✅ Ready! (using your graphics card)", OK_TEXT)
         else:
-            self.status.config(text="✅ Ready — but running on the CPU, so it will be slow. "
-                                    "Updating your NVIDIA driver and re-running Setup may fix that.", fg="#b45309")
+            self.set_status("✅ Ready — but running on the CPU, so it will be slow. Updating your NVIDIA "
+                            "driver and re-running setup.bat may fix that.", WARN_TEXT)
 
     def on_error(self, msg):
-        self.progress.stop()
-        self.progress.config(mode="determinate", value=0)
+        self.stop_spinner()
         self.set_busy(False)
-        self.status.config(text=f"❌ {msg}", fg="#dc2626")
+        self.set_status(f"❌ {msg}", ERR_TEXT)
         messagebox.showerror("Mynah", msg)
 
-    # ------------------------------------------------------------ updates
+    def on_status(self, msg):
+        self.set_status(msg)
+
+    # ============================================================ updates
     def check_updates(self, manual=False):
         if manual:
-            self.check_link.config(text="Checking…")
+            self.check_btn.configure(text="Checking…")
 
         def work():
             try:
@@ -497,30 +670,30 @@ class App:
 
     def on_update_info(self, data):
         info, manual = data
-        self.check_link.config(text="Check for updates")
+        self.check_btn.configure(text="Check for updates")
         if "error" in info:
             if manual:
                 messagebox.showwarning("Mynah", f"Couldn't check for updates (are you online?)\n\n{info['error']}")
             return
         if info["available"]:
             self.update_info = info
-            self.update_label.config(text=f"✨ A new version is available: {info['latest']}  (you have {info['current']})")
-            self.update_bar.pack(fill="x", padx=20, pady=(8, 0), after=self.check_link.master)
+            self.update_label.configure(text=f"✨  A new version is available: {info['latest']}  "
+                                             f"(you have {info['current']})")
+            self.update_bar.pack(fill="x", padx=24, pady=(10, 0), after=self.header_anchor)
         elif manual:
             messagebox.showinfo("Mynah", f"You're up to date! (version {info['current']})")
 
     def do_update(self):
         info = self.update_info or {}
-        notes = info.get("notes", "")
-        msg = f"Update Mynah to version {info.get('latest', '?')}?\n\nYour voices and saved audio are kept."
-        if notes:
-            msg += f"\n\nWhat's new:\n{notes[:800]}"
         if self.busy:
-            messagebox.showinfo("Mynah", "Wait until it finishes speaking, then update.")
+            messagebox.showinfo("Mynah", "Wait until it finishes, then update.")
             return
+        msg = f"Update Mynah to version {info.get('latest', '?')}?\n\nYour voices and saved audio are kept."
+        if info.get("notes"):
+            msg += f"\n\nWhat's new:\n{info['notes'][:800]}"
         if not messagebox.askyesno("Update Mynah", msg):
             return
-        self.update_btn.config(state="disabled", text="Updating…")
+        self.update_btn.configure(state="disabled", text="Updating…")
 
         def work():
             try:
@@ -531,55 +704,57 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def on_update_progress(self, msg):
-        self.update_label.config(text=msg)
+        self.update_label.configure(text=msg)
 
     def on_update_failed(self, err):
-        self.update_btn.config(state="normal", text="⬇  Update now")
+        self.update_btn.configure(state="normal", text="⬇  Update now")
         messagebox.showerror("Mynah", f"The update didn't work. Try again later, or run update.bat.\n\n{err}")
 
     def on_updated(self, version):
-        self.update_label.config(text=f"✅ Updated to {version}!")
+        self.update_label.configure(text=f"✅  Updated to {version}!")
         if messagebox.askyesno("Mynah", f"Updated to version {version}.\n\nRestart Mynah now to use it?"):
             self.restart()
 
     def restart(self):
+        import subprocess
         stop_audio()
         launcher = updater.APP_DIR / "Start Mynah.bat"
         if sys.platform.startswith("win") and launcher.exists():
             subprocess.Popen(["cmd", "/c", str(launcher)], cwd=str(updater.APP_DIR),
                              creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
         else:
-            subprocess.Popen([sys.executable, str(Path(__file__).resolve())], cwd=str(updater.APP_DIR))
-        self.root.destroy()
+            subprocess.Popen([sys.executable, str(updater.APP_DIR / "launch.py")], cwd=str(updater.APP_DIR))
+        self.destroy()
+        import os
         os._exit(0)
 
-    # ------------------------------------------------------------ voices
+    # ============================================================ voices
     def new_voice(self):
         files = filedialog.askopenfilenames(
             title="Pick audio files of ONE person talking",
             filetypes=[("Audio files", " ".join(f"*{t}" for t in AUDIO_TYPES)), ("All files", "*.*")])
-        if not files:
-            return
-        self._name_and_make(list(files), Path(files[0]).stem.replace("_", " ")[:30])
+        if files:
+            self._name_and_make(list(files), Path(files[0]).stem.replace("_", " ")[:30])
 
     def record_voice(self):
-        d = RecordDialog(self.root)
-        self.root.wait_window(d)
+        d = RecordDialog(self)
+        self.wait_window(d)
         if d.result:
             self._name_and_make([str(d.result)], "My voice")
 
     def _name_and_make(self, files, guess):
-        name = simpledialog.askstring("Name this voice", "What should this voice be called?\n"
-                                      "(Short and simple, e.g. Mike — you'll use it in [brackets] for scripts)",
-                                      initialvalue=guess, parent=self.root)
+        count = f"{len(files)} file{'s' if len(files) != 1 else ''}"
+        name = AskDialog.ask(self, "Name this voice",
+                             f"What should this voice be called? ({count})\n"
+                             "Short and simple, e.g. Mike — you'll use it in [brackets] for conversations.",
+                             value=guess)
         if not name or not Engine.clean_name(name):
             return
         if Engine.clean_name(name) in Engine.list_voices():
             if not messagebox.askyesno("Replace?", f"A voice called “{name}” already exists. Replace it?"):
                 return
         self.set_busy(True, "Making the voice…")
-        self.progress.config(mode="indeterminate")
-        self.progress.start(12)
+        self.start_spinner()
         self.run_bg(self._make_voice, name, list(files), self.clean_var.get())
 
     def _make_voice(self, name, files, clean):
@@ -587,81 +762,82 @@ class App:
                                           progress=lambda m: self.events.put(("status", m)))
         self.events.put(("voice_made", result))
 
-    def on_status(self, msg):
-        self.status.config(text=msg, fg=MUTED)
-
     def on_voice_made(self, result):
         name, secs, notes = result
-        self.progress.stop()
-        self.progress.config(mode="determinate", value=0)
+        self.stop_spinner()
         self.set_busy(False)
         self.refresh_voices(select=name)
         tip = "  Tip: a bit more audio (10–20 s) usually sounds better." if secs < 6 else ""
         extra = f" — {', '.join(notes)}" if notes else ""
-        self.status.config(text=f"✅ Voice “{name}” saved ({secs:.0f} s of audio{extra}).{tip}  "
-                                "Click ▶ Hear it to check.", fg=GREEN)
+        self.set_status(f"✅ Voice “{name}” saved ({secs:.0f} s of audio{extra}).{tip}  Click ▶ Hear it to check.",
+                        OK_TEXT)
+
+    def current_voice(self):
+        v = self.voice_var.get()
+        return v if v in Engine.list_voices() else None
 
     def hear_voice(self):
-        v = self.voice_var.get()
-        p = Engine.reference_path(v) if v else None
-        if p and p.exists():
-            play_wav(p)
+        v = self.current_voice()
+        if v:
+            play_wav(Engine.reference_path(v))
         else:
-            messagebox.showinfo("Mynah", "Make a voice first with “New voice”.")
+            messagebox.showinfo("Mynah", "Make a voice first — drop audio files in step 1, or Record.")
 
     def delete_voice(self):
-        v = self.voice_var.get()
-        if v and v in Engine.list_voices() and messagebox.askyesno("Delete voice", f"Delete the voice “{v}”?"):
+        v = self.current_voice()
+        if v and messagebox.askyesno("Delete voice", f"Delete the voice “{v}”?"):
             self.engine.delete_voice(v)
             self.refresh_voices()
 
     def add_speaker(self):
-        v = self.voice_var.get()
-        if v not in Engine.list_voices():
+        v = self.current_voice()
+        if not v:
             messagebox.showinfo("Mynah", "Pick a voice in step 1 first — its name gets added as [Name].")
             return
-        idx = self.text.index("insert")
+        box = getattr(self.text, "_textbox", self.text)
+        idx = box.index("insert")
         prefix = "" if idx.endswith(".0") else "\n"
-        self.text.insert("insert", f"{prefix}[{v}] ")
-        self.text.focus_set()
+        box.insert("insert", f"{prefix}[{v}] ")
+        box.focus_set()
 
-    # ------------------------------------------------------------ speaking
+    # ============================================================ speaking
+    def fx(self):
+        return {"enhance": bool(self.enh_var.get()), "speed": round(float(self.speed_var.get()), 2),
+                "pitch": round(float(self.pitch_var.get()), 1), "preset": self.preset_var.get(),
+                "loudness": bool(self.loud_var.get())}
+
+    def reset_fx(self):
+        self.preset_var.set("Natural")
+        self.speed_var.set(1.0)
+        self.pitch_var.set(0.0)
+        self.speed_lbl.configure(text="1.00×")
+        self.pitch_lbl.configure(text="0")
+        self.enh_var.set(False)
+        self.loud_var.set(True)
+
     def speak(self):
-        voice = self.voice_var.get()
+        voice = self.current_voice()
         text = self.text.get("1.0", "end").strip()
-        if voice not in Engine.list_voices():
-            messagebox.showinfo("Mynah", "Step 1 first: click “New voice” and pick some audio files.")
+        if not voice:
+            messagebox.showinfo("Mynah", "Step 1 first: drop some audio files of a voice, or click Record.")
             return
         if not text:
             messagebox.showinfo("Mynah", "Step 2 first: type something for the voice to say.")
             return
         stop_audio()
         self.stop_flag = False
-        self.progress.config(value=0)
+        self.progress.set(0)
         self.set_busy(True, "Getting the voice ready…", stoppable=True)
         self.run_bg(self._speak, voice, text, self.style_var.get(), self.fx(), self.fmt_var.get())
 
     def request_stop(self):
         self.stop_flag = True
-        self.status.config(text="Stopping after this sentence…")
-
-    def fx(self):
-        return {"enhance": self.enh_var.get(), "speed": float(self.speed_var.get()),
-                "pitch": float(self.pitch_var.get()), "preset": self.preset_var.get(),
-                "loudness": self.loud_var.get()}
-
-    def reset_fx(self):
-        self.preset_var.set("Natural")
-        self.speed_var.set(1.0)
-        self.pitch_var.set(0.0)
-        self.enh_var.set(False)
-        self.loud_var.set(True)
+        self.set_status("Stopping after this sentence…")
 
     def _speak(self, voice, text, style, fx, fmt):
-        take = self.engine.make_take(
-            voice, text, style,
-            on_progress=lambda i, n, v: self.events.put(("progress", (i, n, v))),
-            should_stop=lambda: self.stop_flag)
+        take = self.engine.make_take(voice, text, style,
+                                     on_progress=lambda i, n, v: self.events.put(("progress", (i, n, v))),
+                                     should_stop=lambda: self.stop_flag)
         if take is None:
             self.events.put(("spoken", None))
             return
@@ -671,18 +847,19 @@ class App:
 
     def on_progress(self, data):
         i, n, v = data
-        self.progress.config(value=100 * i / max(n, 1))
+        self.progress.set(i / max(n, 1))
         if i < n:
-            self.status.config(text=f"Speaking… part {i + 1} of {n}  ({v})", fg=MUTED)
+            self.set_status(f"Speaking… part {i + 1} of {n}  ({v})")
 
     def on_spoken(self, result):
         self.set_busy(False)
         if result is None:
-            self.progress.config(value=0)
-            self.status.config(text="Stopped.", fg=MUTED)
+            self.progress.set(0)
+            self.set_status("Stopped.")
             return
         take, play_path, saved, notes = result
         self.take = take
+        self.progress.set(1)
         self.fill_lines()
         self.show_result(play_path, saved, notes)
 
@@ -690,112 +867,8 @@ class App:
         self.last_output = play_path
         self.last_name = saved.stem
         extra = f"  ({', '.join(notes)})" if notes else ""
-        self.status.config(text=f"{msg} Saved as {saved.name}{extra}", fg=GREEN)
+        self.set_status(f"{msg} Saved as {saved.name}{extra}", OK_TEXT)
         play_wav(play_path)
-
-    # ------------------------------------------------------------ sound & lines
-    def need_take(self):
-        if self.take is None:
-            messagebox.showinfo("Mynah", "Press SPEAK first.")
-            return False
-        if self.busy:
-            return False
-        return True
-
-    def apply_fx(self):
-        if not self.need_take():
-            return
-        stop_audio()
-        self.set_busy(True, "Applying sound…")
-        self.run_bg(self._apply_fx, self.fx(), self.fmt_var.get())
-
-    def _apply_fx(self, fx, fmt):
-        play, saved, notes = self.engine.render(self.take, fx, fmt)
-        self.events.put(("rendered", (play, saved, notes)))
-
-    def on_rendered(self, data):
-        self.set_busy(False)
-        self.show_result(*data, msg="✅ Sound updated!")
-
-    def fill_lines(self, select=None):
-        self.lines_box.delete(0, "end")
-        multi = len({l["voice"] for l in self.take["lines"]}) > 1
-        for i, line in enumerate(self.take["lines"]):
-            who = f"[{line['voice']}] " if multi else ""
-            self.lines_box.insert("end", f" {i + 1}. {who}{line['text']}")
-        if select is not None:
-            self.lines_box.selection_set(select)
-            self.lines_box.see(select)
-
-    def selected_line(self):
-        if not self.need_take():
-            return None
-        sel = self.lines_box.curselection()
-        if not sel:
-            if len(self.take["lines"]) == 1:
-                return 0
-            messagebox.showinfo("Mynah", "Click a line in the list first.")
-            return None
-        return sel[0]
-
-    def play_line(self):
-        i = self.selected_line()
-        if i is None:
-            return
-        stop_audio()
-        self.set_busy(True, f"Playing line {i + 1}…")
-        self.run_bg(self._play_line, i, self.fx())
-
-    def _play_line(self, i, fx):
-        play, _, _ = self.engine.render(self.take, fx, only=i)
-        self.events.put(("line_ready", (i, play)))
-
-    def on_line_ready(self, data):
-        i, play = data
-        self.set_busy(False, f"▶ Line {i + 1}")
-        play_wav(play)
-
-    def redo_line(self, new_text=None):
-        i = self.selected_line()
-        if i is None:
-            return
-        stop_audio()
-        self.set_busy(True, f"Redoing line {i + 1}…")
-        self.progress.config(mode="indeterminate")
-        self.progress.start(12)
-        self.run_bg(self._redo_line, i, new_text, self.fx(), self.fmt_var.get())
-
-    def edit_line(self):
-        i = self.selected_line()
-        if i is None:
-            return
-        new = simpledialog.askstring("Change words", "Type the new wording for this line.\n"
-                                     "Tip: spell tricky words how they sound (e.g. “Kef-ear-man”).",
-                                     initialvalue=self.take["lines"][i]["text"], parent=self.root)
-        if new and new.strip():
-            self.redo_line_with(i, new)
-
-    def redo_line_with(self, i, text):
-        self.lines_box.selection_clear(0, "end")
-        self.lines_box.selection_set(i)
-        self.redo_line(new_text=text)
-
-    def _redo_line(self, i, new_text, fx, fmt):
-        self.engine.redo_line(self.take, i, new_text)
-        line_play, _, _ = self.engine.render(self.take, fx, only=i)
-        play, saved, notes = self.engine.render(self.take, fx, fmt)
-        self.events.put(("line_redone", (i, line_play, play, saved, notes)))
-
-    def on_line_redone(self, data):
-        i, line_play, play, saved, notes = data
-        self.progress.stop()
-        self.progress.config(mode="determinate", value=100)
-        self.set_busy(False)
-        self.fill_lines(select=i)
-        self.last_output, self.last_name = play, saved.stem
-        self.status.config(text=f"✅ Line {i + 1} redone — playing it now. The full file is updated too "
-                                f"(▶ Play again to hear everything).", fg=GREEN)
-        play_wav(line_play)
 
     def play_last(self):
         if self.last_output and Path(self.last_output).exists():
@@ -812,29 +885,137 @@ class App:
         if dest:
             try:
                 convert_audio(self.last_output, dest)
-                self.status.config(text=f"💾 Saved to {dest}", fg=GREEN)
+                self.set_status(f"💾 Saved to {dest}", OK_TEXT)
             except Exception as e:  # noqa: BLE001
                 messagebox.showerror("Mynah", f"Couldn't save that file.\n\n{e}")
 
+    # ============================================================ sound & lines
+    def need_take(self):
+        if self.take is None:
+            messagebox.showinfo("Mynah", "Press SPEAK first.")
+            return False
+        return not self.busy
+
+    def apply_fx(self):
+        if not self.need_take():
+            return
+        stop_audio()
+        self.set_busy(True, "Applying sound…")
+        self.start_spinner()
+        self.run_bg(self._apply_fx, self.fx(), self.fmt_var.get())
+
+    def _apply_fx(self, fx, fmt):
+        self.events.put(("rendered", self.engine.render(self.take, fx, fmt)))
+
+    def on_rendered(self, data):
+        self.stop_spinner(1)
+        self.set_busy(False)
+        self.show_result(*data, msg="✅ Sound updated!")
+
+    def fill_lines(self, highlight=None):
+        for w in self.line_rows:
+            w.destroy()
+        self.line_rows = []
+        self.lines_empty.pack_forget()
+        multi = len({l["voice"] for l in self.take["lines"]}) > 1
+        for i, line in enumerate(self.take["lines"]):
+            row = ctk.CTkFrame(self.lines_frame, fg_color=ROW_ACTIVE if i == highlight else ROW_BG,
+                               corner_radius=10)
+            row.pack(fill="x", padx=4, pady=3)
+            row.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(row, text=f"{i + 1}", width=26, font=self.fonts["button"],
+                         text_color=MUTED).grid(row=0, column=0, padx=(8, 0), pady=8, sticky="n")
+            who = f"[{line['voice']}]  " if multi else ""
+            ctk.CTkLabel(row, text=who + line["text"], font=self.fonts["line"], text_color=TEXT, anchor="w",
+                         justify="left", wraplength=290).grid(row=0, column=1, sticky="ew", padx=8, pady=8)
+            btns = ctk.CTkFrame(row, fg_color="transparent")
+            btns.grid(row=0, column=2, padx=(0, 6), pady=6, sticky="n")
+            for sym, fn, tip_color in (("▶", self.play_line, SOFT), ("↻", self.redo_line, GREEN),
+                                       ("✎", self.edit_line, SOFT)):
+                is_green = tip_color is GREEN
+                ctk.CTkButton(btns, text=sym, width=32, height=30, corner_radius=8, font=self.fonts["button"],
+                              fg_color=GREEN if is_green else SOFT,
+                              hover_color=GREEN_HOVER if is_green else SOFT_HOVER,
+                              text_color="white" if is_green else TEXT,
+                              command=lambda i=i, fn=fn: fn(i)).pack(side="left", padx=2)
+            self.line_rows.append(row)
+
+    def play_line(self, i):
+        if not self.need_take():
+            return
+        stop_audio()
+        self.set_busy(True, f"Playing line {i + 1}…")
+        self.run_bg(self._play_line, i, self.fx())
+
+    def _play_line(self, i, fx):
+        play, _, _ = self.engine.render(self.take, fx, only=i)
+        self.events.put(("line_ready", (i, play)))
+
+    def on_line_ready(self, data):
+        i, play = data
+        self.set_busy(False, f"▶ Line {i + 1}")
+        play_wav(play)
+
+    def redo_line(self, i, new_text=None):
+        if not self.need_take():
+            return
+        stop_audio()
+        if 0 <= i < len(self.line_rows):
+            self.line_rows[i].configure(fg_color=ROW_ACTIVE)
+        self.set_busy(True, f"Redoing line {i + 1}…")
+        self.start_spinner()
+        self.run_bg(self._redo_line, i, new_text, self.fx(), self.fmt_var.get())
+
+    def edit_line(self, i):
+        if not self.need_take():
+            return
+        new = AskDialog.ask(self, "Change words", "Type the new wording for this line.\n"
+                            "Tip: spell tricky words the way they sound (e.g. “Kef-ear-man”).",
+                            value=self.take["lines"][i]["text"], multiline=True)
+        if new:
+            self.redo_line(i, new)
+
+    def _redo_line(self, i, new_text, fx, fmt):
+        self.engine.redo_line(self.take, i, new_text)
+        line_play, _, _ = self.engine.render(self.take, fx, only=i)
+        play, saved, notes = self.engine.render(self.take, fx, fmt)
+        self.events.put(("line_redone", (i, line_play, play, saved, notes)))
+
+    def on_line_redone(self, data):
+        i, line_play, play, saved, notes = data
+        self.stop_spinner(1)
+        self.set_busy(False)
+        self.fill_lines(highlight=i)
+        self.last_output, self.last_name = play, saved.stem
+        self.set_status(f"✅ Line {i + 1} redone — playing it now. The saved file is updated too "
+                        "(▶ Play to hear everything).", OK_TEXT)
+        play_wav(line_play)
+
     def on_close(self):
         stop_audio()
-        self.root.destroy()
-        os._exit(0)  # don't wait for a generation thread
+        self.destroy()
+        import os
+        os._exit(0)
+
+
+def build():
+    """Create the window. Raises if anything goes wrong (launch.py then falls back to the classic window)."""
+    ctk.set_appearance_mode("system")
+    ctk.set_default_color_theme("blue")
+    try:
+        return MainWindow()
+    except BaseException:
+        half_built = getattr(tk, "_default_root", None)
+        if half_built is not None:
+            try:
+                half_built.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
 
 
 def main():
-    if sys.stdout is None or sys.stderr is None:  # started without a console (pythonw)
-        log = open(Path(__file__).with_name("log.txt"), "w", encoding="utf-8", buffering=1)  # noqa: SIM115
-        sys.stdout = sys.stderr = log
-    if sys.platform.startswith("win"):
-        try:
-            import ctypes
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
-        except Exception:  # noqa: BLE001
-            pass
-    root = tk.Tk()
-    App(root)
-    root.mainloop()
+    build().mainloop()
 
 
 if __name__ == "__main__":

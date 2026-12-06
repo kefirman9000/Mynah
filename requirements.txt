@@ -13,7 +13,9 @@ huggingface_hub
 omegaconf
 pykakasi==2.3.0
 spacy-pkuseg
-# app (window uses tkinter, built into Python)
+# app window
+customtkinter==5.2.2
+tkinterdnd2
 soundfile>=0.12.1
 sounddevice
 noisereduce

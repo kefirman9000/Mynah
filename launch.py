@@ -59,8 +59,21 @@ def main():
     faulthandler.enable(log)  # also records hard crashes (e.g. a broken GPU driver)
 
     try:
-        import mynah
-        mynah.main()
+        window = None
+        if "--classic" not in sys.argv:
+            try:
+                import mynah
+                window = mynah.build()
+            except Exception:  # noqa: BLE001
+                log.write("\nModern window failed - falling back to the classic window:\n")
+                log.write(traceback.format_exc() + "\n")
+                log.flush()
+                window = None
+        if window is not None:
+            window.mainloop()
+        else:
+            import mynah_classic
+            mynah_classic.main()
     except SystemExit:
         raise
     except BaseException as e:  # noqa: BLE001

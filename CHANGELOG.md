@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0
+- 🎨 New modern window: rounded cards, cleaner layout, Light / Dark / System theme.
+- 📥 Drag and drop: drop audio files anywhere on the window to make a voice, or a .txt / .srt file to load text.
+- ✎ Every line now has its own ▶ ↻ ✎ buttons in "Fix a line".
+- Speed and pitch show their values; style and file type are one-click buttons.
+- Safety net: if the new window can't start on your PC, Mynah opens the classic window instead.
+
 ## 1.1.1
 - Fix: the window didn't open in 1.1.0 (a button setting crashed on startup).
 - If Mynah ever fails to start, it now shows the error instead of closing silently, and writes the details to log.txt.

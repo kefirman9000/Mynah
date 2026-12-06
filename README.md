@@ -18,11 +18,11 @@ After that, just double-click `Start Mynah.bat` whenever you want to use it.
 
 ## How to use
 
-1. **Choose a voice**
+1. **Choose a voice** (tip: just **drag audio files onto the window**)
    - **🎤 Record** — read the short text on screen into your mic (about 15 seconds), click **Listen** to check, then **Use this** and give it a name.
    - **📁 From files** — pick one or more audio files of ONE person talking (10–20 seconds total, no music or background noise).
    - Click **▶ Hear it** to check a saved voice.
-2. **Type what it should say** — any length. Pick a speaking style if you like (Normal, Calm, Expressive, Very dramatic).
+2. **Type what it should say** — any length, or drag a `.txt` file onto the window. Pick a speaking style if you like (Normal, Calm, Expressive, Very dramatic).
 3. **Press SPEAK** — it plays automatically and is saved as **MP3** or **WAV** (pick next to *File type*). Use **💾 Save as…** to put a copy somewhere else, or **📂 Open folder** to see everything you've made.
 
 ### Sound (right side)
@@ -54,6 +54,10 @@ Start a line with a saved voice's name in square brackets. The **👥 Add speake
 ```
 
 Lines without a name are read by the previous speaker (or by the voice picked in step 1 if no name has come up yet). Names don't care about upper/lower case.
+
+## Look
+
+Switch between **Light**, **Dark** or **System** theme at the top right. If the modern window ever fails to start on your PC, Mynah automatically opens the classic window instead.
 
 ## Updating
 
