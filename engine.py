@@ -555,7 +555,8 @@ class Engine:
         gap = np.zeros(int(0.3 * sr), dtype=np.float32)
         reps = int(np.ceil(TURBO_MIN_REF / max(info.duration, 0.5))) + 1
         looped = np.concatenate([np.concatenate([y, gap])] * reps)
-        out = TEMP_DIR / f"turbo_ref_{re.sub(r'[^\w]+', '_', voice)}.wav"
+        safe = re.sub(r"[^\w]+", "_", voice)  # (Python 3.11: no backslashes inside f-string braces)
+        out = TEMP_DIR / f"turbo_ref_{safe}.wav"
         sf.write(out, looped, sr)
         return out
 

@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.5.3
+- Fix: Mynah couldn't start with the Chatterbox Turbo engine (a line of code that newer Python accepts, but the Python 3.11 Mynah uses doesn't). Every file is now checked against Python 3.11.
+
 ## 1.5.2
 - The background voice server (used by other apps) now answers straight away while it loads, and says what it's doing ("Downloading Chatterbox Turbo (first time only, about 2 GB)…"). Before, apps could only wait.
 - If the chosen engine can't load, the server reports why and falls back to Chatterbox, so your voices keep working (it used to just close). Details stay in log-server.txt.
