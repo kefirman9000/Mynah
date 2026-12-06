@@ -25,6 +25,25 @@ After that, just double-click `Start Mynah.bat` whenever you want to use it.
 2. **Type what it should say** — any length. Pick a speaking style if you like (Normal, Calm, Expressive, Very dramatic).
 3. **Press SPEAK** — it plays automatically and is saved as **MP3** or **WAV** (pick next to *File type*). Use **💾 Save as…** to put a copy somewhere else, or **📂 Open folder** to see everything you've made.
 
+### Sound (right side)
+- **Effect**: Natural, Podcast, Radio, Phone, Megaphone, Deep voice, Big room, Robot.
+- **Speed** and **Pitch** sliders.
+- **✨ Enhance**: clearer, fuller sound. Mynah has a built-in version, and you can optionally double-click `install-enhance.bat` to add the AI enhancer (Resemble Enhance). Installing that one may not work on every PC; if it doesn't, Mynah keeps using the built-in one.
+- **📺 YouTube loudness** (on by default): even volume at the level YouTube expects, never distorted.
+- Changed your mind? Click **🔄 Apply to last result**. The sound updates without making the voice again.
+
+### Fix a line
+After SPEAK, every sentence shows up in **Fix a line**. Click one, then:
+- **▶ Play line**: hear just that line (or double-click it).
+- **↻ Redo line**: make it again. Every try sounds a little different.
+- **✎ Change words**: reword it, or spell a tricky word the way it sounds, and redo it.
+
+The saved file is updated automatically.
+
+### Better voices
+- Keep **🧹 Clean up background noise** ticked (it's on by default).
+- Long files are OK: give it a whole video or podcast, and Mynah picks the clearest ~18 seconds of the main speaker, skipping silence, music-like parts and other people as best it can. Click **▶ Hear it** to check what it picked.
+
 ### Conversations with several voices
 Start a line with a saved voice's name in square brackets. The **👥 Add speaker** button types it for you (pick the voice in step 1, then click it).
 
@@ -46,7 +65,7 @@ You can also click **Check for updates** (top right), or double-click `update.ba
 - **It says "running on the CPU"** — update your NVIDIA driver, then double-click `setup.bat` and start again.
 - **"Setup isn't finished"** — double-click `setup.bat`, wait for "Setup finished", start again.
 - **The voice doesn't sound like the person** — use cleaner clips (just talking, no music/echo), about 10–20 seconds total.
-- **A word is skipped or weird** — press SPEAK again (every take is a little different) or reword the sentence.
+- **A word is skipped or weird** — click that line under *Fix a line* and press **↻ Redo line** or **✎ Change words**.
 - **Record button says it can't use the mic** — Windows Settings > Privacy & security > Microphone > allow desktop apps; also check the right mic is the default.
 - **"aren't saved voices"** — a [Name] in your text doesn't match a saved voice. Check the spelling.
 - Error details are written to `log.txt` in this folder.

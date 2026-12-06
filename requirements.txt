@@ -14,4 +14,7 @@ pykakasi
 # app (window uses tkinter, built into Python)
 soundfile>=0.12.1
 sounddevice
+noisereduce
+pyloudnorm
+scipy
 lameenc

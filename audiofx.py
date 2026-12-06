@@ -1,0 +1,342 @@
+"""Mynah audio tools: sample cleanup, best-part picker and the output sound chain.
+
+Everything here is plain DSP (numpy / scipy / librosa) so it works on any PC.
+The optional AI enhancer (Resemble Enhance) is used only if it's installed.
+"""
+
+import importlib.util
+
+import numpy as np
+from scipy import signal
+
+# ====================================================================== basics
+
+def _db(x):
+    return 20 * np.log10(np.maximum(x, 1e-9))
+
+
+def _peaking(f0, gain_db, q, sr):
+    a = 10 ** (gain_db / 40)
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / (2 * q)
+    b = [1 + alpha * a, -2 * np.cos(w0), 1 - alpha * a]
+    den = [1 + alpha / a, -2 * np.cos(w0), 1 - alpha / a]
+    return np.array(b) / den[0], np.array(den) / den[0]
+
+
+def _shelf(f0, gain_db, sr, high):
+    a = 10 ** (gain_db / 40)
+    w0 = 2 * np.pi * f0 / sr
+    alpha = np.sin(w0) / 2 * np.sqrt(2)
+    cw, sa = np.cos(w0), 2 * np.sqrt(a) * alpha
+    if high:
+        b = [a * ((a + 1) + (a - 1) * cw + sa), -2 * a * ((a - 1) + (a + 1) * cw), a * ((a + 1) + (a - 1) * cw - sa)]
+        den = [(a + 1) - (a - 1) * cw + sa, 2 * ((a - 1) - (a + 1) * cw), (a + 1) - (a - 1) * cw - sa]
+    else:
+        b = [a * ((a + 1) - (a - 1) * cw + sa), 2 * a * ((a - 1) - (a + 1) * cw), a * ((a + 1) - (a - 1) * cw - sa)]
+        den = [(a + 1) + (a - 1) * cw + sa, -2 * ((a - 1) + (a + 1) * cw), (a + 1) + (a - 1) * cw - sa]
+    return np.array(b) / den[0], np.array(den) / den[0]
+
+
+def eq(y, sr, bands):
+    """bands: list of ("peak", f, gain, q) / ("low", f, gain) / ("high", f, gain)."""
+    for band in bands:
+        kind = band[0]
+        if kind == "peak":
+            b, a = _peaking(band[1], band[2], band[3], sr)
+        else:
+            b, a = _shelf(band[1], band[2], sr, high=(kind == "high"))
+        y = signal.lfilter(b, a, y)
+    return y.astype(np.float32)
+
+
+def highpass(y, sr, f, order=2):
+    return signal.sosfilt(signal.butter(order, f, "highpass", fs=sr, output="sos"), y).astype(np.float32)
+
+
+def lowpass(y, sr, f, order=4):
+    f = min(f, sr / 2 * 0.95)
+    return signal.sosfilt(signal.butter(order, f, "lowpass", fs=sr, output="sos"), y).astype(np.float32)
+
+
+def bandpass(y, sr, lo, hi, order=4):
+    hi = min(hi, sr / 2 * 0.95)
+    return signal.sosfilt(signal.butter(order, [lo, hi], "bandpass", fs=sr, output="sos"), y).astype(np.float32)
+
+
+def compress(y, sr, thresh_db=-20.0, ratio=3.0, attack_ms=5.0, release_ms=80.0, makeup=True):
+    """Simple block-based compressor (fast, no per-sample Python loop)."""
+    if len(y) == 0:
+        return y
+    block = max(1, int(sr * 0.005))
+    n = int(np.ceil(len(y) / block))
+    padded = np.pad(y, (0, n * block - len(y)))
+    level = _db(np.sqrt(np.mean(padded.reshape(n, block) ** 2, axis=1)))
+    over = np.maximum(level - thresh_db, 0)
+    target = -over * (1 - 1 / ratio)
+    att = np.exp(-block / (sr * attack_ms / 1000))
+    rel = np.exp(-block / (sr * release_ms / 1000))
+    gain = np.empty(n)
+    g = 0.0
+    for i, t in enumerate(target):  # ~200 iterations per second of audio
+        coef = att if t < g else rel
+        g = coef * g + (1 - coef) * t
+        gain[i] = g
+    gain_lin = 10 ** (np.repeat(gain, block)[: len(y)] / 20)
+    out = y * gain_lin
+    if makeup:
+        out *= 10 ** (-np.median(gain[level > -60]) / 20) if np.any(level > -60) else 1.0
+    return out.astype(np.float32)
+
+
+def saturate(y, drive=2.0):
+    return (np.tanh(drive * y) / np.tanh(drive)).astype(np.float32)
+
+
+def reverb(y, sr, seconds=1.2, wet=0.22):
+    rng = np.random.default_rng(7)
+    n = int(sr * seconds)
+    ir = rng.standard_normal(n) * np.exp(-np.linspace(0, 7, n))
+    ir = lowpass(ir.astype(np.float32), sr, 6000)
+    ir /= np.sqrt(np.sum(ir ** 2)) + 1e-9
+    tail = signal.fftconvolve(y, ir)[: len(y) + n // 2]
+    dry = np.pad(y, (0, len(tail) - len(y)))
+    return ((1 - wet) * dry + wet * tail).astype(np.float32)
+
+
+def normalize_peak(y, peak=0.95):
+    m = float(np.max(np.abs(y))) if len(y) else 0.0
+    return (y * (peak / m)).astype(np.float32) if m > 0 else y
+
+
+# ====================================================================== 1. sample cleanup
+
+def clean_noise(y, sr):
+    """Remove steady background noise (hum, hiss, fans, room tone)."""
+    try:
+        import noisereduce as nr
+    except ImportError:
+        return y
+    if len(y) < sr:
+        return y
+    out = nr.reduce_noise(y=y, sr=sr, stationary=False, prop_decrease=0.85)
+    return highpass(np.asarray(out, dtype=np.float32), sr, 60)
+
+
+# ====================================================================== 3. best-part picker
+
+def pick_best(y, sr, target=18.0, min_input=30.0):
+    """From long audio, keep the clearest ~target seconds of the main speaker.
+
+    Skips silence, very noisy or clipped bits, music-like bits and parts that sound
+    like a different person. Short audio (< min_input s) is returned as-is.
+    Returns (audio, info_text).
+    """
+    import librosa
+
+    total = len(y) / sr
+    if total < min_input:
+        return y, ""
+
+    intervals = librosa.effects.split(y, top_db=30, frame_length=2048, hop_length=512)
+    # merge regions separated by short pauses, then cut long ones into ~5 s pieces
+    merged = []
+    for s, e in intervals:
+        if merged and (s - merged[-1][1]) < 0.35 * sr:
+            merged[-1][1] = e
+        else:
+            merged.append([s, e])
+    regions = []
+    for s, e in merged:
+        step = int(5 * sr)
+        while e - s > step * 1.5:
+            regions.append((s, s + step))
+            s += step
+        if e - s >= 0.8 * sr:
+            regions.append((s, e))
+    if not regions:
+        return y, ""
+
+    frame_rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
+    floor_db = float(np.percentile(_db(frame_rms), 10))
+
+    feats = []
+    for s, e in regions:
+        seg = y[s:e]
+        rms_db = float(_db(np.sqrt(np.mean(seg ** 2))))
+        flat = float(np.mean(librosa.feature.spectral_flatness(y=seg)))
+        clip = float(np.mean(np.abs(seg) > 0.98))
+        mfcc = librosa.feature.mfcc(y=seg, sr=sr, n_mfcc=13)
+        # speech changes pitch/timbre a lot; steady music & tones don't
+        variability = float(np.mean(np.std(mfcc[1:], axis=1)))
+        feats.append({"s": s, "e": e, "snr": rms_db - floor_db, "flat": flat, "clip": clip,
+                      "var": variability, "mfcc": mfcc.mean(axis=1)})
+
+    # main speaker = median voice; drop regions that sound like someone else
+    means = np.stack([f["mfcc"] for f in feats])
+    center = np.median(means, axis=0)
+    dist = np.linalg.norm(means - center, axis=1)
+    mad = np.median(np.abs(dist - np.median(dist))) + 1e-6
+    limit = np.median(dist) + 3.0 * mad
+    var_med = np.median([f["var"] for f in feats])
+
+    for f, d in zip(feats, dist):
+        score = f["snr"] - 25 * f["flat"] - 60 * f["clip"]
+        if f["var"] < 0.6 * var_med:  # too steady: likely music / tone
+            score -= 10
+        if d > limit:
+            score -= 25
+        f["score"] = score
+
+    chosen, used = [], 0.0
+    for f in sorted(feats, key=lambda f: f["score"], reverse=True):
+        if used >= target:
+            break
+        chosen.append(f)
+        used += (f["e"] - f["s"]) / sr
+    chosen.sort(key=lambda f: f["s"])
+    gap = np.zeros(int(0.25 * sr), dtype=np.float32)
+    parts = []
+    for f in chosen:
+        parts += [y[f["s"]:f["e"]], gap]
+    out = np.concatenate(parts).astype(np.float32)
+    info = f"picked the clearest {used:.0f} s out of {total / 60:.1f} min" if total >= 90 else \
+        f"picked the clearest {used:.0f} s out of {total:.0f} s"
+    return out, info
+
+
+# ====================================================================== 5. enhance
+
+def ai_enhance_available():
+    return importlib.util.find_spec("resemble_enhance") is not None
+
+
+_ai_ok = None  # None = not tried yet
+
+
+def enhance(y, sr, device="cpu"):
+    """Returns (audio, sr, method). Uses AI enhancer if installed, else built-in polish."""
+    global _ai_ok
+    if _ai_ok is not False and ai_enhance_available():
+        try:
+            import torch
+            from resemble_enhance.enhancer.inference import enhance as re_enhance
+
+            wav, new_sr = re_enhance(torch.from_numpy(np.ascontiguousarray(y)), sr, device,
+                                     nfe=32, solver="midpoint", lambd=0.1, tau=0.5)
+            _ai_ok = True
+            return wav.detach().cpu().numpy().astype(np.float32), int(new_sr), "AI"
+        except Exception as e:  # noqa: BLE001
+            print(f"[enhance] AI enhancer failed, using built-in polish: {e}")
+            _ai_ok = False
+    return polish(y, sr), sr, "built-in"
+
+
+def polish(y, sr):
+    """Built-in 'studio' cleanup: rumble cut, less mud, more clarity and air, gentle leveling."""
+    y = highpass(y, sr, 70)
+    y = eq(y, sr, [("peak", 320, -2.0, 1.0), ("peak", 3200, 2.0, 0.9), ("high", 8500, 2.5)])
+    return compress(y, sr, thresh_db=-22, ratio=2.0, attack_ms=8, release_ms=120)
+
+
+# ====================================================================== 7. sound presets
+
+PRESETS = ["Natural", "Podcast", "Radio", "Phone", "Megaphone", "Deep voice", "Big room", "Robot"]
+
+
+def apply_preset(y, sr, name):
+    if name == "Podcast":
+        y = highpass(y, sr, 80)
+        y = eq(y, sr, [("low", 180, 2.5), ("peak", 400, -2.0, 1.0), ("peak", 3500, 2.0, 1.0), ("high", 9000, 2.0)])
+        y = compress(y, sr, thresh_db=-24, ratio=3.0)
+    elif name == "Radio":
+        y = bandpass(y, sr, 200, 5000)
+        y = eq(y, sr, [("peak", 2000, 4.0, 0.8)])
+        y = compress(y, sr, thresh_db=-28, ratio=5.0)
+        y = saturate(normalize_peak(y, 0.9), 1.5)
+    elif name == "Phone":
+        import librosa
+        y = bandpass(y, sr, 300, 3400)
+        y = librosa.resample(librosa.resample(y, orig_sr=sr, target_sr=8000), orig_sr=8000, target_sr=sr)
+        y = compress(np.asarray(y, dtype=np.float32), sr, thresh_db=-26, ratio=4.0)
+        y = saturate(normalize_peak(y, 0.9), 2.0)
+    elif name == "Megaphone":
+        y = bandpass(y, sr, 600, 3000, order=6)
+        y = eq(y, sr, [("peak", 1500, 6.0, 1.2)])
+        y = saturate(normalize_peak(y, 0.9), 6.0)
+    elif name == "Deep voice":
+        import librosa
+        y = librosa.effects.pitch_shift(y, sr=sr, n_steps=-3)
+        y = eq(np.asarray(y, dtype=np.float32), sr, [("low", 200, 3.0)])
+    elif name == "Big room":
+        y = reverb(y, sr, seconds=1.6, wet=0.25)
+    elif name == "Robot":
+        t = np.arange(len(y)) / sr
+        y = (y * np.sin(2 * np.pi * 45 * t)).astype(np.float32)
+        y = saturate(normalize_peak(bandpass(y, sr, 150, 6000), 0.9), 1.5)
+    return np.asarray(y, dtype=np.float32)
+
+
+# ====================================================================== 8. speed & pitch
+
+def speed_pitch(y, sr, speed=1.0, semitones=0.0):
+    import librosa
+    if abs(semitones) > 0.01:
+        y = librosa.effects.pitch_shift(y, sr=sr, n_steps=float(semitones))
+    if abs(speed - 1.0) > 0.01:
+        y = librosa.effects.time_stretch(y, rate=float(speed))
+    return np.asarray(y, dtype=np.float32)
+
+
+# ====================================================================== 6. loudness
+
+def loudness(y, sr, target_lufs=-14.0, ceiling_db=-1.0):
+    """Level to YouTube/Spotify loudness (-14 LUFS) with a soft limiter so nothing clips."""
+    if len(y) < int(0.5 * sr):
+        return normalize_peak(y, 0.9)
+    try:
+        import pyloudnorm as pyln
+        meter = pyln.Meter(sr)
+        lufs = meter.integrated_loudness(y.astype(np.float64))
+        if np.isfinite(lufs):
+            y = y * (10 ** ((target_lufs - lufs) / 20))
+        else:
+            y = normalize_peak(y, 0.9)
+    except ImportError:
+        y = normalize_peak(y, 0.9)
+    thr = 10 ** (ceiling_db / 20) * 0.9
+    a = np.abs(y)
+    over = a > thr
+    if np.any(over):
+        y = y.copy()
+        y[over] = np.sign(y[over]) * (thr + (1 - thr) * np.tanh((a[over] - thr) / (1 - thr)))
+    m = float(np.max(np.abs(y)))
+    ceiling = 10 ** (ceiling_db / 20)
+    if m > ceiling:
+        y = y * (ceiling / m)
+    return y.astype(np.float32)
+
+
+# ====================================================================== the full output chain
+
+DEFAULT_FX = {"enhance": False, "speed": 1.0, "pitch": 0.0, "preset": "Natural", "loudness": True}
+
+
+def process(y, sr, fx, device="cpu"):
+    """Apply enhance -> speed/pitch -> preset -> loudness. Returns (audio, sr, notes)."""
+    fx = {**DEFAULT_FX, **(fx or {})}
+    notes = []
+    y = np.asarray(y, dtype=np.float32)
+    if fx["enhance"]:
+        y, sr, method = enhance(y, sr, device)
+        notes.append(f"enhanced ({method})")
+    if abs(fx["speed"] - 1) > 0.01 or abs(fx["pitch"]) > 0.01:
+        y = speed_pitch(y, sr, fx["speed"], fx["pitch"])
+    if fx["preset"] and fx["preset"] != "Natural":
+        y = apply_preset(y, sr, fx["preset"])
+        notes.append(fx["preset"].lower())
+    if fx["loudness"]:
+        y = loudness(y, sr)
+    else:
+        y = np.clip(y, -1, 1)
+    return y.astype(np.float32), sr, notes

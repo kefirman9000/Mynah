@@ -18,6 +18,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 
+import audiofx
 import updater
 from engine import AUDIO_TYPES, OUTPUT_DIR, STYLES, TEMP_DIR, Engine, convert_audio
 
@@ -82,13 +83,13 @@ def small_button(parent, text, command):
 
 def card(parent, step, title, hint):
     outer = tk.Frame(parent, bg=CARD, highlightbackground="#e5e7eb", highlightthickness=1)
-    outer.pack(fill="x", padx=20, pady=8)
+    outer.pack(fill="x", padx=10, pady=7)
     head = tk.Frame(outer, bg=CARD)
     head.pack(fill="x", padx=16, pady=(12, 2))
     tk.Label(head, text=f" {step} ", bg=ACCENT, fg="white", font=("Segoe UI", 12, "bold")).pack(side="left")
     tk.Label(head, text=f"  {title}", bg=CARD, fg=TEXT, font=FONT_BIG).pack(side="left")
     tk.Label(outer, text=hint, bg=CARD, fg=MUTED, font=("Segoe UI", 10), justify="left",
-             wraplength=640).pack(anchor="w", padx=16)
+             wraplength=470).pack(anchor="w", padx=16)
     body = tk.Frame(outer, bg=CARD)
     body.pack(fill="x", padx=16, pady=(8, 14))
     return body
@@ -241,11 +242,12 @@ class App:
         self.stop_flag = False
         self.last_output = None
         self.last_name = "speech"
+        self.take = None
 
         root.title(f"Mynah  v{updater.local_version()}")
         root.configure(bg=BG)
-        root.geometry("760x830")
-        root.minsize(640, 760)
+        root.geometry("1140x800")
+        root.minsize(1000, 740)
 
         style = ttk.Style()
         try:
@@ -275,15 +277,22 @@ class App:
         self.update_btn.pack(side="right", padx=10, pady=6)
         self.update_info = None
 
+        body = tk.Frame(root, bg=BG)
+        body.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        left = tk.Frame(body, bg=BG)
+        left.pack(side="left", fill="both", expand=True)
+        right = tk.Frame(body, bg=BG, width=470)
+        right.pack(side="left", fill="both", expand=True)
+
         # ---- step 1: voice
-        b1 = card(root, 1, "Choose a voice",
+        b1 = card(left, 1, "Choose a voice",
                   "No voice yet? Click “Record” and read a few lines into your mic, or “From files” to use "
-                  "audio of one person talking (about 10–20 seconds, no music or noise).")
+                  "audio of one person talking. Long videos or podcasts are fine — Mynah picks the clearest part.")
         row = tk.Frame(b1, bg=CARD)
         row.pack(fill="x")
         self.voice_var = tk.StringVar()
         self.voice_box = ttk.Combobox(row, textvariable=self.voice_var, state="readonly",
-                                      font=FONT, width=20)
+                                      font=FONT, width=14)
         self.voice_box.pack(side="left", padx=(0, 8))
         self.rec_btn = big_button(row, "🎤 Record", self.record_voice, color=GREEN, hover="#15803d",
                                   font=("Segoe UI", 11, "bold"))
@@ -293,12 +302,15 @@ class App:
         self.new_btn.pack(side="left", padx=(0, 8))
         small_button(row, "▶ Hear it", self.hear_voice).pack(side="left", padx=(0, 6))
         small_button(row, "🗑", self.delete_voice).pack(side="left")
+        self.clean_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(b1, text="🧹 Clean up background noise in new voices (recommended)", variable=self.clean_var,
+                       bg=CARD, fg=TEXT, activebackground=CARD, font=FONT, anchor="w").pack(fill="x", pady=(8, 0))
 
         # ---- step 2: text
-        b2 = card(root, 2, "Type what it should say",
+        b2 = card(left, 2, "Type what it should say",
                   "Any length. Want a conversation? Start lines with a voice name in brackets, like "
                   "[Mike] Hi there!  — the “Add speaker” button types it for you.")
-        self.text = tk.Text(b2, height=8, font=("Segoe UI", 12), wrap="word", relief="solid", bd=1,
+        self.text = tk.Text(b2, height=7, font=("Segoe UI", 12), wrap="word", relief="solid", bd=1,
                             highlightthickness=0, padx=8, pady=6)
         self.text.pack(fill="x")
         self.text.insert("1.0", "Hello! This is my cloned voice. Pretty cool, right?")
@@ -311,13 +323,13 @@ class App:
         small_button(srow, "👥 Add speaker", self.add_speaker).pack(side="right")
 
         # ---- step 3: speak
-        b3 = card(root, 3, "Press Speak", "The result plays automatically and is saved for you.")
+        b3 = card(left, 3, "Press Speak", "The result plays automatically and is saved for you.")
         self.speak_btn = big_button(b3, "🔊   SPEAK", self.speak, font=("Segoe UI", 16, "bold"), pady=12)
         self.speak_btn.pack(fill="x")
         self.progress = ttk.Progressbar(b3, style="green.Horizontal.TProgressbar", mode="determinate")
         self.progress.pack(fill="x", pady=(10, 4))
         self.status = tk.Label(b3, text="", bg=CARD, fg=MUTED, font=FONT, anchor="w", justify="left",
-                               wraplength=640)
+                               wraplength=480)
         self.status.pack(fill="x")
         out_row = tk.Frame(b3, bg=CARD)
         out_row.pack(fill="x", pady=(8, 0))
@@ -331,6 +343,61 @@ class App:
         self.fmt_var = tk.StringVar(value="MP3")
         ttk.Combobox(out_row, textvariable=self.fmt_var, values=["MP3", "WAV"], state="readonly",
                      font=FONT, width=5).pack(side="left")
+
+        # ---- sound
+        b4 = card(right, "♪", "Sound", "Change these any time — “Apply to last result” updates it "
+                                         "without making the voice again.")
+        g = tk.Frame(b4, bg=CARD)
+        g.pack(fill="x")
+        tk.Label(g, text="Effect:", bg=CARD, fg=TEXT, font=FONT).grid(row=0, column=0, sticky="w")
+        self.preset_var = tk.StringVar(value="Natural")
+        ttk.Combobox(g, textvariable=self.preset_var, values=audiofx.PRESETS, state="readonly",
+                     font=FONT, width=14).grid(row=0, column=1, sticky="w", padx=8, pady=3)
+        tk.Label(g, text="Speed:", bg=CARD, fg=TEXT, font=FONT).grid(row=1, column=0, sticky="w")
+        self.speed_var = tk.DoubleVar(value=1.0)
+        tk.Scale(g, variable=self.speed_var, from_=0.75, to=1.25, resolution=0.05, orient="horizontal",
+                 length=260, bg=CARD, highlightthickness=0, troughcolor="#e5e7eb", font=("Segoe UI", 9)
+                 ).grid(row=1, column=1, sticky="w", padx=8)
+        tk.Label(g, text="slower ← → faster", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).grid(row=1, column=2, sticky="w")
+        tk.Label(g, text="Pitch:", bg=CARD, fg=TEXT, font=FONT).grid(row=2, column=0, sticky="w")
+        self.pitch_var = tk.DoubleVar(value=0.0)
+        tk.Scale(g, variable=self.pitch_var, from_=-6, to=6, resolution=0.5, orient="horizontal",
+                 length=260, bg=CARD, highlightthickness=0, troughcolor="#e5e7eb", font=("Segoe UI", 9)
+                 ).grid(row=2, column=1, sticky="w", padx=8)
+        tk.Label(g, text="deeper ← → higher", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).grid(row=2, column=2, sticky="w")
+        self.enh_var = tk.BooleanVar(value=False)
+        enh_kind = "AI" if audiofx.ai_enhance_available() else "built-in"
+        tk.Checkbutton(b4, text=f"✨ Enhance — clearer, fuller sound ({enh_kind})", variable=self.enh_var,
+                       bg=CARD, fg=TEXT, activebackground=CARD, font=FONT, anchor="w").pack(fill="x", pady=(6, 0))
+        self.loud_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(b4, text="📺 YouTube loudness — even volume, never too quiet or distorted",
+                       variable=self.loud_var, bg=CARD, fg=TEXT, activebackground=CARD, font=FONT,
+                       anchor="w").pack(fill="x")
+        frow = tk.Frame(b4, bg=CARD)
+        frow.pack(fill="x", pady=(8, 0))
+        big_button(frow, "🔄 Apply to last result", self.apply_fx, font=("Segoe UI", 10, "bold"),
+                   pady=4).pack(side="left")
+        small_button(frow, "Reset", self.reset_fx).pack(side="left", padx=8)
+
+        # ---- lines
+        b5 = card(right, "✎", "Fix a line", "Something sound off? Click the line, then Redo (every try is "
+                                             "a bit different) or Change words.")
+        lf = tk.Frame(b5, bg=CARD)
+        lf.pack(fill="both", expand=True)
+        self.lines_box = tk.Listbox(lf, height=9, font=("Segoe UI", 10), activestyle="none", relief="solid",
+                                    bd=1, highlightthickness=0, selectbackground=ACCENT, exportselection=False)
+        sb = ttk.Scrollbar(lf, orient="vertical", command=self.lines_box.yview)
+        self.lines_box.config(yscrollcommand=sb.set)
+        self.lines_box.pack(side="left", fill="both", expand=True)
+        sb.pack(side="left", fill="y")
+        self.lines_box.insert("end", "  (your lines show up here after you press SPEAK)")
+        self.lines_box.bind("<Double-Button-1>", lambda e: self.play_line())
+        lrow = tk.Frame(b5, bg=CARD)
+        lrow.pack(fill="x", pady=(8, 0))
+        small_button(lrow, "▶ Play line", self.play_line).pack(side="left", padx=(0, 6))
+        big_button(lrow, "↻ Redo line", self.redo_line, color=GREEN, hover="#15803d",
+                   font=("Segoe UI", 10, "bold"), pady=4).pack(side="left", padx=(0, 6))
+        small_button(lrow, "✎ Change words", self.edit_line).pack(side="left")
 
         self.refresh_voices()
         self.set_busy(True, "Starting the voice engine… (the very first time it downloads a few GB — "
@@ -509,18 +576,28 @@ class App:
             if not messagebox.askyesno("Replace?", f"A voice called “{name}” already exists. Replace it?"):
                 return
         self.set_busy(True, "Making the voice…")
-        self.run_bg(self._make_voice, name, list(files))
+        self.progress.config(mode="indeterminate")
+        self.progress.start(12)
+        self.run_bg(self._make_voice, name, list(files), self.clean_var.get())
 
-    def _make_voice(self, name, files):
-        result = self.engine.create_voice(name, files)
+    def _make_voice(self, name, files, clean):
+        result = self.engine.create_voice(name, files, clean=clean,
+                                          progress=lambda m: self.events.put(("status", m)))
         self.events.put(("voice_made", result))
 
+    def on_status(self, msg):
+        self.status.config(text=msg, fg=MUTED)
+
     def on_voice_made(self, result):
-        name, secs = result
+        name, secs, notes = result
+        self.progress.stop()
+        self.progress.config(mode="determinate", value=0)
         self.set_busy(False)
         self.refresh_voices(select=name)
         tip = "  Tip: a bit more audio (10–20 s) usually sounds better." if secs < 6 else ""
-        self.status.config(text=f"✅ Voice “{name}” saved ({secs:.0f} seconds of audio).{tip}", fg=GREEN)
+        extra = f" — {', '.join(notes)}" if notes else ""
+        self.status.config(text=f"✅ Voice “{name}” saved ({secs:.0f} s of audio{extra}).{tip}  "
+                                "Click ▶ Hear it to check.", fg=GREEN)
 
     def hear_voice(self):
         v = self.voice_var.get()
@@ -560,18 +637,35 @@ class App:
         self.stop_flag = False
         self.progress.config(value=0)
         self.set_busy(True, "Getting the voice ready…", stoppable=True)
-        self.run_bg(self._speak, voice, text, self.style_var.get(), self.fmt_var.get())
+        self.run_bg(self._speak, voice, text, self.style_var.get(), self.fx(), self.fmt_var.get())
 
     def request_stop(self):
         self.stop_flag = True
         self.status.config(text="Stopping after this sentence…")
 
-    def _speak(self, voice, text, style, fmt):
-        result = self.engine.speak(
-            voice, text, style, fmt,
+    def fx(self):
+        return {"enhance": self.enh_var.get(), "speed": float(self.speed_var.get()),
+                "pitch": float(self.pitch_var.get()), "preset": self.preset_var.get(),
+                "loudness": self.loud_var.get()}
+
+    def reset_fx(self):
+        self.preset_var.set("Natural")
+        self.speed_var.set(1.0)
+        self.pitch_var.set(0.0)
+        self.enh_var.set(False)
+        self.loud_var.set(True)
+
+    def _speak(self, voice, text, style, fx, fmt):
+        take = self.engine.make_take(
+            voice, text, style,
             on_progress=lambda i, n, v: self.events.put(("progress", (i, n, v))),
             should_stop=lambda: self.stop_flag)
-        self.events.put(("spoken", result))
+        if take is None:
+            self.events.put(("spoken", None))
+            return
+        self.events.put(("status", "Finishing the sound…"))
+        play, saved, notes = self.engine.render(take, fx, fmt)
+        self.events.put(("spoken", (take, play, saved, notes)))
 
     def on_progress(self, data):
         i, n, v = data
@@ -585,11 +679,121 @@ class App:
             self.progress.config(value=0)
             self.status.config(text="Stopped.", fg=MUTED)
             return
-        play_path, saved = result
+        take, play_path, saved, notes = result
+        self.take = take
+        self.fill_lines()
+        self.show_result(play_path, saved, notes)
+
+    def show_result(self, play_path, saved, notes, msg="✅ Done!"):
         self.last_output = play_path
         self.last_name = saved.stem
-        self.status.config(text=f"✅ Done! Saved as {saved.name}  (📂 Open folder to find it)", fg=GREEN)
+        extra = f"  ({', '.join(notes)})" if notes else ""
+        self.status.config(text=f"{msg} Saved as {saved.name}{extra}", fg=GREEN)
         play_wav(play_path)
+
+    # ------------------------------------------------------------ sound & lines
+    def need_take(self):
+        if self.take is None:
+            messagebox.showinfo("Mynah", "Press SPEAK first.")
+            return False
+        if self.busy:
+            return False
+        return True
+
+    def apply_fx(self):
+        if not self.need_take():
+            return
+        stop_audio()
+        self.set_busy(True, "Applying sound…")
+        self.run_bg(self._apply_fx, self.fx(), self.fmt_var.get())
+
+    def _apply_fx(self, fx, fmt):
+        play, saved, notes = self.engine.render(self.take, fx, fmt)
+        self.events.put(("rendered", (play, saved, notes)))
+
+    def on_rendered(self, data):
+        self.set_busy(False)
+        self.show_result(*data, msg="✅ Sound updated!")
+
+    def fill_lines(self, select=None):
+        self.lines_box.delete(0, "end")
+        multi = len({l["voice"] for l in self.take["lines"]}) > 1
+        for i, line in enumerate(self.take["lines"]):
+            who = f"[{line['voice']}] " if multi else ""
+            self.lines_box.insert("end", f" {i + 1}. {who}{line['text']}")
+        if select is not None:
+            self.lines_box.selection_set(select)
+            self.lines_box.see(select)
+
+    def selected_line(self):
+        if not self.need_take():
+            return None
+        sel = self.lines_box.curselection()
+        if not sel:
+            if len(self.take["lines"]) == 1:
+                return 0
+            messagebox.showinfo("Mynah", "Click a line in the list first.")
+            return None
+        return sel[0]
+
+    def play_line(self):
+        i = self.selected_line()
+        if i is None:
+            return
+        stop_audio()
+        self.set_busy(True, f"Playing line {i + 1}…")
+        self.run_bg(self._play_line, i, self.fx())
+
+    def _play_line(self, i, fx):
+        play, _, _ = self.engine.render(self.take, fx, only=i)
+        self.events.put(("line_ready", (i, play)))
+
+    def on_line_ready(self, data):
+        i, play = data
+        self.set_busy(False, f"▶ Line {i + 1}")
+        play_wav(play)
+
+    def redo_line(self, new_text=None):
+        i = self.selected_line()
+        if i is None:
+            return
+        stop_audio()
+        self.set_busy(True, f"Redoing line {i + 1}…")
+        self.progress.config(mode="indeterminate")
+        self.progress.start(12)
+        self.run_bg(self._redo_line, i, new_text, self.fx(), self.fmt_var.get())
+
+    def edit_line(self):
+        i = self.selected_line()
+        if i is None:
+            return
+        new = simpledialog.askstring("Change words", "Type the new wording for this line.\n"
+                                     "Tip: spell tricky words how they sound (e.g. “Kef-ear-man”).",
+                                     initialvalue=self.take["lines"][i]["text"], parent=self.root)
+        if new and new.strip():
+            self.redo_line_with(i, new)
+
+    def redo_line_with(self, i, text):
+        self.lines_box.selection_clear(0, "end")
+        self.lines_box.selection_set(i)
+        self.redo_line(new_text=text)
+
+    def _redo_line(self, i, new_text, fx, fmt):
+        self.engine.redo_line(self.take, i, new_text)
+        line_play, _, _ = self.engine.render(self.take, fx, only=i)
+        play, saved, notes = self.engine.render(self.take, fx, fmt)
+        self.events.put(("line_redone", (i, line_play, play, saved, notes)))
+
+    def on_line_redone(self, data):
+        i, line_play, play, saved, notes = data
+        self.progress.stop()
+        self.progress.config(mode="determinate", value=100)
+        self.set_busy(False)
+        self.fill_lines(select=i)
+        self.last_output, self.last_name = play, saved.stem
+        self.status.config(text=f"✅ Line {i + 1} redone — playing it now. The full file is updated too "
+                                f"(▶ Play again to hear everything).", fg=GREEN)
+        play_wav(line_play)
 
     def play_last(self):
         if self.last_output and Path(self.last_output).exists():
