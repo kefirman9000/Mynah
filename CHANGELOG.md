@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.0
+- 🎤 Other apps can now **listen** too: speech-to-text on this PC (Whisper), used by the Local AI Coding Manager's voice chat. The speech model downloads once, the first time it's used (about 1.6 GB on a graphics card, much smaller on the processor).
+- Faster first words: apps can get a voice ready ahead of time.
+- MP3 output for other apps (smaller files when saving chat replies).
+- Memory controls for other apps: free Mynah's graphics memory when a big AI model needs it (it loads again when next needed), or run Mynah on the processor instead.
+- If the graphics card is full when Mynah loads, it now falls back to the processor instead of failing.
+- "Mynah voice server.bat" can be started with --cpu.
+
 ## 1.3.0
 - 🔌 Other apps can now speak with your voices. While Mynah is open, apps on this PC (like the Local AI Coding Manager, which can read its chat replies aloud) can use your saved voices. Nothing is reachable from the internet or from websites.
 - New "Mynah voice server.bat" starts just the voice engine with no window. Opening Mynah takes over from it, so the engine is only loaded once.

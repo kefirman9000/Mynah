@@ -72,22 +72,78 @@ class Engine:
         self.device = None
         self._conds = {}   # (voice, exaggeration) -> prepared conditionals
         self.lock = threading.RLock()  # the window and the voice server take turns on the model
+        self.prefer = None                 # None (best available) or "cpu"
 
     # ------------------------------------------------------------ model
-    def load(self):
+    def load(self, prefer=None):
+        """Load the voice model. prefer="cpu" keeps it off the graphics card."""
         import torch
         from chatterbox.tts import ChatterboxTTS
 
+        prefer = prefer or self.prefer
         device = "cpu"
-        if torch.cuda.is_available():
+        if prefer != "cpu" and torch.cuda.is_available():
             try:
                 torch.zeros(1, device="cuda").add_(1)
                 device = "cuda"
             except Exception:  # noqa: BLE001
                 device = "cpu"
+        try:
+            self.model = ChatterboxTTS.from_pretrained(device=device)
+        except Exception as e:  # noqa: BLE001  - not enough graphics memory: fall back to the processor
+            if device != "cuda" or "out of memory" not in str(e).lower():
+                raise
+            torch.cuda.empty_cache()
+            device = "cpu"
+            self.model = ChatterboxTTS.from_pretrained(device=device)
         self.device = device
-        self.model = ChatterboxTTS.from_pretrained(device=device)
+        self._conds = {}
         return device
+
+    @property
+    def sr(self):
+        """Sample rate of the voice model (Chatterbox makes 24 kHz audio)."""
+        m = self.model
+        return int(getattr(m, "sr", 24000)) if m is not None else 24000
+
+    def ensure_loaded(self):
+        with self.lock:
+            if self.model is None:
+                self.load()
+        return self.device
+
+    def unload(self):
+        """Free the voice model's memory (it loads again the next time it's needed)."""
+        with self.lock:
+            if self.model is None:
+                return
+            self.model = None
+            self._conds = {}
+            import gc
+
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def set_preference(self, prefer):
+        """'cuda', 'cpu' or 'auto'. Takes effect the next time the model loads."""
+        prefer = prefer if prefer in ("cuda", "cpu") else None
+        if prefer != self.prefer:
+            self.prefer = prefer
+            if self.model is not None and prefer and prefer != self.device:
+                self.unload()
+
+    def warm(self, voice, style="Normal"):
+        """Load the model and get a voice ready, so the first sentence starts quickly."""
+        exag = STYLES.get(style, STYLES["Normal"])[0]
+        with self.lock:
+            self.ensure_loaded()
+            self._use_voice(voice, exag)
 
     # ------------------------------------------------------------ voices
     @staticmethod
@@ -237,14 +293,14 @@ class Engine:
 
         exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
         with self.lock, torch.inference_mode():
+            self.ensure_loaded()
             self._use_voice(voice, exag)
             wav = self.model.generate(text, exaggeration=exag, cfg_weight=cfg, temperature=temp)
         return wav.squeeze(0).detach().cpu().numpy().astype(np.float32)
 
     def make_take(self, voice, text, style="Normal", on_progress=None, should_stop=None):
         """Generate every line. Returns a Take (dict) or None if stopped."""
-        if self.model is None:
-            raise RuntimeError("The voice engine is still loading.")
+        self.ensure_loaded()
         segments = self.parse_script(text, voice)
         for v, _ in segments:
             if not v or not self.reference_path(v).exists():
@@ -263,7 +319,7 @@ class Engine:
         speakers = list(dict.fromkeys(j["voice"] for j in jobs))
         who = speakers[0] if len(speakers) == 1 else "+".join(speakers)[:40]
         slug = re.sub(r"[^\w]+", "_", jobs[0]["text"][:30]).strip("_") or "speech"
-        return {"lines": jobs, "style": style, "sr": self.model.sr,
+        return {"lines": jobs, "style": style, "sr": self.sr,
                 "name": f"{who}_{time.strftime('%Y%m%d-%H%M%S')}_{slug}"}
 
     def redo_line(self, take, index, new_text=None):

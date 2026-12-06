@@ -68,7 +68,7 @@ def main():
                 idle = 0
         try:
             import voiceserver
-            voiceserver.run_background(idle)
+            voiceserver.run_background(idle, "cpu" if "--cpu" in sys.argv else None)
         except BaseException:  # noqa: BLE001
             log.write("\n" + traceback.format_exc())
             log.flush()

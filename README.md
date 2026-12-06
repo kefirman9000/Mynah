@@ -62,6 +62,10 @@ Don't want the Mynah window open? Double-click **`Mynah voice server.bat`** to s
 
 It only listens on this computer (127.0.0.1, port 47830); websites and other computers can't use it.
 
+Other apps can also use Mynah to **turn speech into text** (for talking to the Local AI Coding Manager), save
+replies as **MP3**, and ask Mynah to **free its graphics memory** when a big AI model needs room. The Local AI
+Coding Manager, Stick Explainer, 3D Explainer and Shelf Reader all list your Mynah voices.
+
 ## Look
 
 Switch between **Light**, **Dark** or **System** theme at the top right. If the modern window ever fails to start on your PC, Mynah automatically opens the classic window instead.

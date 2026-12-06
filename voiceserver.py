@@ -4,30 +4,38 @@ Listens only on 127.0.0.1 (this computer). Websites can't use it: every request
 needs the X-Mynah-Client header, which browsers won't send to another site
 without permission, and Mynah never gives that permission.
 
-    GET  /api/status   -> {"app": "mynah", "version", "ready", "device", "voices", "styles"}
-    POST /api/speak    {"text", "voice", "style"?, "speed"?}  -> audio/wav
+    GET  /api/status   -> {"app": "mynah", "version", "ready", "loaded", "device", "prefer",
+                           "voices", "styles", "features", "background"}
+    POST /api/speak    {"text", "voice", "style"?, "speed"?, "format"?: "wav"|"mp3"} -> audio
+    POST /api/warm     {"voice", "style"?}   get a voice ready so the first words come quickly
+    POST /api/listen   body: a WAV recording -> {"text"}   (speech to text, on this PC)
+    POST /api/mp3      body: a WAV file -> audio/mpeg
+    POST /api/unload   free graphics memory now (loads again when next needed)
+    POST /api/device   {"device": "cuda"|"cpu"|"auto"}  where the models run
     POST /api/quit     stops a background server (only when started with --server)
 
-Used by the Local AI Coding Manager to read chat replies aloud.
+Used by the Local AI Coding Manager (reads chats aloud, voice chat), Stick
+Explainer, 3D Explainer and Shelf Reader.
 """
 
 import io
 import json
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 
 PORT = 47830
 MAX_TEXT = 4000
+MAX_AUDIO = 60 << 20  # 60 MB of uploaded audio
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device"]
 
 
 def wav_bytes(audio, sr):
     """16-bit mono WAV, written with the standard library."""
-    import wave
-
     pcm = (np.clip(np.asarray(audio, dtype=np.float32), -1, 1) * 32767).astype("<i2").tobytes()
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -38,6 +46,36 @@ def wav_bytes(audio, sr):
     return buf.getvalue()
 
 
+def read_wav(data):
+    """WAV bytes -> (mono float32 samples, sample rate)."""
+    with wave.open(io.BytesIO(data), "rb") as w:
+        ch, width, sr, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        raw = w.readframes(n)
+    if width == 2:
+        a = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768
+    elif width == 4:
+        a = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648
+    elif width == 1:
+        a = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128) / 128
+    else:
+        raise ValueError("That WAV format isn't supported.")
+    if ch > 1:
+        a = a.reshape(-1, ch).mean(axis=1)
+    return a, sr
+
+
+def mp3_bytes(audio, sr, bitrate=128):
+    import lameenc
+
+    enc = lameenc.Encoder()
+    enc.set_bit_rate(bitrate)
+    enc.set_in_sample_rate(int(sr))
+    enc.set_channels(1)
+    enc.set_quality(2)
+    pcm = (np.clip(np.asarray(audio, dtype=np.float32), -1, 1) * 32767).astype("<i2").tobytes()
+    return bytes(enc.encode(pcm) + enc.flush())
+
+
 class VoiceServer:
     """Runs next to the Mynah window (or on its own with --server)."""
 
@@ -46,12 +84,14 @@ class VoiceServer:
         self.version = version
         self.background = background
         self.idle_exit = idle_exit          # seconds without requests before a background server quits (0 = never)
-        self.on_request = on_request        # optional callback(text) for the window's status line
+        self.on_request = on_request        # optional callback(client, what) for the window's status line
         self.ready = False
         self.device = None
         self.last_used = time.time()
         self.httpd = None
         self.error = None
+        self._listener = None
+        self.warming = None
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -108,35 +148,52 @@ class VoiceServer:
                 import os
                 os._exit(0)
 
+    @property
+    def listener(self):
+        if self._listener is None:
+            import stt
+
+            self._listener = stt.Listener()
+        return self._listener
+
     # ------------------------------------------------------------ work
     def status(self):
         from engine import STYLES, Engine
-        return {"app": "mynah", "version": self.version, "ready": self.ready, "device": self.device,
-                "voices": Engine.list_voices(), "styles": list(STYLES), "background": self.background}
+
+        loaded = self.engine.model is not None
+        return {"app": "mynah", "version": self.version, "ready": self.ready, "loaded": loaded,
+                "device": self.engine.device if loaded else None, "prefer": self.engine.prefer or "auto",
+                "listenLoaded": self._listener is not None and self._listener.pipe is not None,
+                "warming": self.warming, "voices": Engine.list_voices(), "styles": list(STYLES),
+                "features": FEATURES, "background": self.background}
+
+    def _voice(self, name):
+        from engine import Engine
+
+        voices = {v.lower(): v for v in Engine.list_voices()}
+        if str(name or "").lower() not in voices:
+            raise LookupError(f"There's no saved voice called '{name}'.")
+        return voices[str(name).lower()]
 
     def speak(self, req):
         from engine import STYLES, Engine
 
         text = str(req.get("text") or "").strip()[:MAX_TEXT]
-        voice = str(req.get("voice") or "")
         style = str(req.get("style") or "Normal")
         if style not in STYLES:
             style = "Normal"
         if not text:
             raise ValueError("No text to say.")
-        voices = {v.lower(): v for v in Engine.list_voices()}
-        if voice.lower() not in voices:
-            raise LookupError(f"There's no saved voice called '{voice}'.")
-        voice = voices[voice.lower()]
+        voice = self._voice(req.get("voice"))
         if not self.ready:
             raise RuntimeError("Mynah's voice engine is still starting.")
 
         parts = []
-        sr = self.engine.model.sr
-        pause = np.zeros(int(sr * 0.2), dtype=np.float32)
+        pause = np.zeros(int(self.engine.sr * 0.2), dtype=np.float32)
         for chunk in Engine.split_text(text):
             parts += [self.engine._generate(voice, chunk, style), pause]  # noqa: SLF001
         audio = np.concatenate(parts[:-1])
+        sr = self.engine.sr
 
         import audiofx
         try:
@@ -147,7 +204,45 @@ class VoiceServer:
         if abs(speed - 1) > 0.01:
             audio = audiofx.speed_pitch(audio, sr, speed, 0.0)
         audio = audiofx.normalize_peak(np.asarray(audio, dtype=np.float32), 0.9)
-        return wav_bytes(audio, sr)
+        if str(req.get("format") or "").lower() == "mp3":
+            return mp3_bytes(audio, sr), "audio/mpeg"
+        return wav_bytes(audio, sr), "audio/wav"
+
+    def warm(self, req):
+        from engine import STYLES
+
+        voice = self._voice(req.get("voice"))
+        style = str(req.get("style") or "Normal")
+        if style not in STYLES:
+            style = "Normal"
+        if self.warming or not self.ready:
+            return
+
+        def run():
+            self.warming = voice
+            try:
+                self.engine.warm(voice, style)
+            except Exception:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+            finally:
+                self.warming = None
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def listen(self, data, language=None):
+        audio, sr = read_wav(data)
+        return self.listener.transcribe(audio, sr, prefer=self.engine.prefer, language=language)
+
+    def unload(self):
+        self.engine.unload()
+        if self._listener is not None:
+            self._listener.unload()
+
+    def set_device(self, device):
+        self.engine.set_preference(device)
+        if self._listener is not None and device == "cpu" and self._listener.device != "cpu":
+            self._listener.unload()
 
     # ------------------------------------------------------------ http
     def _handler(self):
@@ -186,32 +281,61 @@ class VoiceServer:
                     return self._send(200, server.status())
                 self._send(404, {"error": "not found"})
 
+            def _body(self, limit):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > limit:
+                    raise OverflowError("That's too much audio for one go.")
+                return self.rfile.read(n) if n else b""
+
             def do_POST(self):
                 if not self._allowed():
                     return
                 path = self.path.split("?")[0]
-                try:
-                    n = min(int(self.headers.get("Content-Length") or 0), 100_000)
-                    req = json.loads(self.rfile.read(n) or b"{}")
-                except (ValueError, json.JSONDecodeError):
-                    return self._send(400, {"error": "bad request"})
-                if path == "/api/quit" and server.background:
-                    self._send(200, {"ok": True})
-                    import os
-                    threading.Timer(0.3, lambda: os._exit(0)).start()
-                    return None
-                if path != "/api/speak":
-                    return self._send(404, {"error": "not found"})
                 client = str(self.headers.get("X-Mynah-Client"))[:40]
-                if server.on_request:
-                    server.on_request(client)
                 try:
-                    return self._send(200, server.speak(req), "audio/wav")
+                    if path in ("/api/listen", "/api/mp3"):
+                        data = self._body(MAX_AUDIO)
+                        if path == "/api/listen":
+                            if server.on_request:
+                                server.on_request(client, "listening")
+                            lang = None
+                            if "lang=" in self.path:
+                                lang = self.path.split("lang=", 1)[1].split("&")[0][:12] or None
+                            return self._send(200, {"text": server.listen(data, lang)})
+                        audio, sr = read_wav(data)
+                        return self._send(200, mp3_bytes(audio, sr), "audio/mpeg")
+                    try:
+                        req = json.loads(self._body(200_000) or b"{}")
+                    except (ValueError, json.JSONDecodeError):
+                        return self._send(400, {"error": "bad request"})
+                    if path == "/api/quit" and server.background:
+                        self._send(200, {"ok": True})
+                        import os
+                        threading.Timer(0.3, lambda: os._exit(0)).start()
+                        return None
+                    if path == "/api/speak":
+                        if server.on_request:
+                            server.on_request(client, "speaking")
+                        body, ctype = server.speak(req)
+                        return self._send(200, body, ctype)
+                    if path == "/api/warm":
+                        server.warm(req)
+                        return self._send(200, {"ok": True})
+                    if path == "/api/unload":
+                        server.unload()
+                        return self._send(200, {"ok": True})
+                    if path == "/api/device":
+                        server.set_device(str(req.get("device") or "auto"))
+                        return self._send(200, server.status())
+                    return self._send(404, {"error": "not found"})
                 except LookupError as e:
                     return self._send(404, {"error": str(e)})
-                except ValueError as e:
-                    return self._send(400, {"error": str(e)})
+                except (ValueError, OverflowError, wave.Error, EOFError) as e:
+                    return self._send(400, {"error": str(e) or "That audio couldn't be read."})
                 except RuntimeError as e:
+                    if "out of memory" in str(e).lower():
+                        return self._send(507, {"error": "Not enough graphics memory. Close a big AI model, "
+                                                         "or let Mynah use the processor."})
                     return self._send(503, {"error": str(e)})
                 except Exception as e:  # noqa: BLE001
                     import traceback
@@ -221,12 +345,13 @@ class VoiceServer:
         return Handler
 
 
-def run_background(idle_exit=0):
+def run_background(idle_exit=0, prefer=None):
     """--server: no window. Load the engine and serve until quit (or idle)."""
     import updater
     from engine import Engine
 
     eng = Engine()
+    eng.prefer = prefer if prefer in ("cpu", "cuda") else None
     srv = VoiceServer(eng, updater.local_version(), background=True, idle_exit=idle_exit)
     if not srv.start():
         print(f"[server] port {PORT} is busy (Mynah is probably already running): {srv.error}")

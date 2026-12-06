@@ -332,7 +332,7 @@ class MainWindow(*_BASE):
         # Let other apps on this PC (like the Local AI Coding Manager) use these voices.
         self.voice_server = voiceserver.VoiceServer(
             self.engine, updater.local_version(),
-            on_request=lambda who: self.events.put(("server_request", who)))
+            on_request=lambda who, what: self.events.put(("server_request", (who, what))))
         self.server_on = False
         self.run_bg(self._start_server_and_engine)
         self.after(100, self.poll)
@@ -667,9 +667,10 @@ class MainWindow(*_BASE):
     def on_status(self, msg):
         self.set_status(msg)
 
-    def on_server_request(self, who):
+    def on_server_request(self, info):
+        who, what = info
         if not self.busy:
-            self.set_status(f"🔌 Speaking for another app ({who})…")
+            self.set_status(f"🔌 {what.capitalize()} for another app ({who})…")
 
     # ============================================================ updates
     def check_updates(self, manual=False):
