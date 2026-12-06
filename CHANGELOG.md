@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.5
+- More natural reading through the voice server (AI Coding Manager, Stick Explainer, 3D Explainer, Shelf Reader):
+  - Numbers, money, percentages, times, dates, years, fractions and units are read the way people say them. For example, "$3.50" is read as "three dollars and fifty cents", "10:30 pm" as "ten thirty PM", "the 1990s" as "the nineteen nineties" and "9/10" as "nine out of ten".
+  - Abbreviations like e.g., i.e., Dr. and vs. are read in full, and emojis and stray symbols are skipped.
+  - The uneven silence the voice model leaves around each sentence is trimmed. Pauses now follow the punctuation: short after a comma, longer after a full stop or question, longest after "…".
+  - Every clip is set to the same loudness, so one sentence isn't quieter than the next.
+
 ## 1.5.4
 - Fix: Chatterbox Turbo sometimes repeated a line ("restarted" it) a few times. Turbo now gets one sentence (or a short group) at a time, and Mynah checks each result: if it's much longer than the words could take, Turbo looped, so it tries again more strictly; if it still runs long, the repeat is cut off with a short fade.
 

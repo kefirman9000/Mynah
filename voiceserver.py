@@ -33,7 +33,7 @@ PORT = 47830
 MAX_TEXT = 4000
 MAX_AUDIO = 60 << 20  # 60 MB of uploaded audio
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
-FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags"]
+FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural"]
 
 
 def wav_bytes(audio, sr):
@@ -95,6 +95,48 @@ def mp3_bytes(audio, sr, bitrate=128):
     enc.set_quality(2)
     pcm = (np.clip(np.asarray(audio, dtype=np.float32), -1, 1) * 32767).astype("<i2").tobytes()
     return bytes(enc.encode(pcm) + enc.flush())
+
+
+
+def tidy_clip(y, sr):
+    """Cut the uneven silence the voice model leaves at the start and end, with
+    tiny fades so nothing clicks. Then the pauses between lines are ours."""
+    if y.size < sr // 10:
+        return y
+    frame = max(1, int(sr * 0.01))
+    n = y.size // frame
+    if n < 3:
+        return y
+    rms = np.sqrt(np.mean(y[: n * frame].reshape(n, frame) ** 2, axis=1) + 1e-12)
+    loud = rms > max(float(np.max(rms)) * 10 ** (-40 / 20), 1e-4)
+    idx = np.flatnonzero(loud)
+    if idx.size == 0:
+        return y
+    a = max(0, (idx[0] - 2) * frame)              # keep ~20 ms before the first sound
+    b = min(y.size, (idx[-1] + 6) * frame)        # and ~60 ms after the last (breath / decay)
+    y = y[a:b].copy()
+    f = min(int(sr * 0.008), y.size // 4)
+    if f > 1:
+        ramp = np.linspace(0, 1, f, dtype=np.float32)
+        y[:f] *= ramp
+        y[-f:] *= ramp[::-1]
+    return y
+
+
+def pause_after(chunk):
+    """How long to pause after a piece, by how it ends (like a person reading)."""
+    c = chunk.rstrip(" \"')]")
+    if c.endswith(("…", "...")):
+        return 0.45
+    if c.endswith("?"):
+        return 0.34
+    if c.endswith(("!", ".")):
+        return 0.28
+    if c.endswith((":", ";")):
+        return 0.22
+    if c.endswith(","):
+        return 0.14
+    return 0.1
 
 
 class VoiceServer:
@@ -246,12 +288,18 @@ class VoiceServer:
         if (self.engine.engine_name or self.engine.wanted) == "Chatterbox Turbo":
             text = actions_to_tags(text)
 
-        parts = []
-        pause = np.zeros(int(self.engine.sr * 0.2), dtype=np.float32)
-        for chunk in Engine.split_text(text):
-            parts += [self.engine._generate(voice, chunk, style), pause]  # noqa: SLF001
-        audio = np.concatenate(parts[:-1])
+        if req.get("natural", True):
+            import speechtext
+            text = speechtext.prepare(text) or text
         sr = self.engine.sr
+        parts = []
+        chunks = Engine.split_text(text)
+        for i, chunk in enumerate(chunks):
+            y = tidy_clip(np.asarray(self.engine._generate(voice, chunk, style), dtype=np.float32), sr)  # noqa: SLF001
+            parts.append(y)
+            if i < len(chunks) - 1:
+                parts.append(np.zeros(int(sr * pause_after(chunk)), dtype=np.float32))
+        audio = np.concatenate([np.zeros(int(sr * 0.03), dtype=np.float32)] + parts + [np.zeros(int(sr * 0.08), dtype=np.float32)])
 
         import audiofx
         try:
@@ -261,7 +309,8 @@ class VoiceServer:
         speed = min(max(speed, 0.5), 2.0)
         if abs(speed - 1) > 0.01:
             audio = audiofx.speed_pitch(audio, sr, speed, 0.0)
-        audio = audiofx.normalize_peak(np.asarray(audio, dtype=np.float32), 0.9)
+        # the same loudness for every clip, so one line isn't quieter than the next
+        audio = audiofx.loudness(np.asarray(audio, dtype=np.float32), sr, -18.0, -1.5)
         if str(req.get("format") or "").lower() == "mp3":
             return mp3_bytes(audio, sr), "audio/mpeg"
         return wav_bytes(audio, sr), "audio/wav"
