@@ -12,6 +12,8 @@ without permission, and Mynah never gives that permission.
     POST /api/mp3      body: a WAV file -> audio/mpeg
     POST /api/unload   free graphics memory now (loads again when next needed)
     POST /api/device   {"device": "cuda"|"cpu"|"auto"}  where the models run
+    POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
+                       (Turbo makes sound tags like [laugh] [sigh] [gasp] real; other engines skip them)
     POST /api/quit     stops a background server (only when started with --server)
 
 Used by the Local AI Coding Manager (reads chats aloud, voice chat), Stick
@@ -31,7 +33,7 @@ PORT = 47830
 MAX_TEXT = 4000
 MAX_AUDIO = 60 << 20  # 60 MB of uploaded audio
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
-FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device"]
+FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags"]
 
 
 def wav_bytes(audio, sr):
@@ -64,6 +66,25 @@ def read_wav(data):
     return a, sr
 
 
+# Written actions that Chatterbox Turbo can actually perform: *laughs*, (sighs), *clears throat* …
+_ACTION_SOUNDS = [
+    (r"laugh(?:s|ing|ed)?(?: softly| quietly| loudly| nervously)?", "laugh"),
+    (r"chuckl(?:e|es|ing|ed)", "chuckle"), (r"giggl(?:e|es|ing|ed)", "chuckle"),
+    (r"sigh(?:s|ing|ed)?", "sigh"), (r"gasp(?:s|ing|ed)?", "gasp"), (r"cough(?:s|ing|ed)?", "cough"),
+    (r"groan(?:s|ing|ed)?", "groan"), (r"sniff(?:s|les|ling|ed)?", "sniff"), (r"shush(?:es|ing|ed)?|shh+", "shush"),
+    (r"clears? (?:his |her |their |my )?throat|clearing (?:his |her |their |my )?throat", "clear throat"),
+]
+
+
+def actions_to_tags(text):
+    """Turn sound actions into Turbo's sound tags: "*laughs*" / "(laughs)" -> "[laugh]"."""
+    import re
+
+    for pat, tag in _ACTION_SOUNDS:
+        text = re.sub(r"(?:\*|\(|\[)\s*(?:" + pat + r")\s*[.!]?\s*(?:\*|\)|\])", f"[{tag}]", text, flags=re.IGNORECASE)
+    return text
+
+
 def mp3_bytes(audio, sr, bitrate=128):
     import lameenc
 
@@ -92,6 +113,7 @@ class VoiceServer:
         self.error = None
         self._listener = None
         self.warming = None
+        self.switching = None
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -158,11 +180,15 @@ class VoiceServer:
 
     # ------------------------------------------------------------ work
     def status(self):
-        from engine import STYLES, Engine
+        from engine import ENGINES, SOUND_TAGS, STYLES, Engine, qwen_installed, saved_engine
 
         loaded = self.engine.ready
+        current = self.engine.engine_name if loaded else (self.engine.wanted or saved_engine())
+        engines = [{"name": n, "about": about, "installed": n != "Qwen3-TTS" or qwen_installed(),
+                    "soundTags": n == "Chatterbox Turbo"} for n, about in ENGINES.items()]
         return {"app": "mynah", "version": self.version, "ready": self.ready, "loaded": loaded,
-                "engine": self.engine.engine_name if loaded else (self.engine.wanted or None),
+                "engine": current, "engines": engines, "soundTags": SOUND_TAGS,
+                "tagsWork": current == "Chatterbox Turbo", "switching": self.switching,
                 "device": self.engine.device if loaded else None, "prefer": self.engine.prefer or "auto",
                 "listenLoaded": self._listener is not None and self._listener.pipe is not None,
                 "warming": self.warming, "voices": Engine.list_voices(), "styles": list(STYLES),
@@ -188,6 +214,8 @@ class VoiceServer:
         voice = self._voice(req.get("voice"))
         if not self.ready:
             raise RuntimeError("Mynah's voice engine is still starting.")
+        if (self.engine.engine_name or self.engine.wanted) == "Chatterbox Turbo":
+            text = actions_to_tags(text)
 
         parts = []
         pause = np.zeros(int(self.engine.sr * 0.2), dtype=np.float32)
@@ -228,6 +256,39 @@ class VoiceServer:
                 traceback.print_exc()
             finally:
                 self.warming = None
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def set_engine(self, name):
+        """Switch the voice engine (Chatterbox, Chatterbox Turbo, Qwen3-TTS) for every app, and remember it."""
+        from engine import ENGINES, qwen_installed
+
+        if name not in ENGINES:
+            raise ValueError(f"Unknown voice engine '{name}'.")
+        if name == "Qwen3-TTS" and not qwen_installed():
+            raise ValueError("Qwen3-TTS isn't installed yet. Double-click install-qwen.bat in Mynah's folder first.")
+        try:  # the window remembers it too
+            import engine as eng_mod
+            data = json.loads(eng_mod.SETTINGS_FILE.read_text(encoding="utf-8")) if eng_mod.SETTINGS_FILE.exists() else {}
+            data["engine"] = name
+            eng_mod.SETTINGS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+        if self.engine.engine_name == name:
+            return
+        self.engine.wanted = name
+        if not self.engine.ready:
+            return
+
+        def run():  # load the new one now, so the next line doesn't wait
+            self.switching = name
+            try:
+                self.engine.load(name)
+            except Exception:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+            finally:
+                self.switching = None
 
         threading.Thread(target=run, daemon=True).start()
 
@@ -325,6 +386,9 @@ class VoiceServer:
                     if path == "/api/unload":
                         server.unload()
                         return self._send(200, {"ok": True})
+                    if path == "/api/engine":
+                        server.set_engine(str(req.get("engine") or ""))
+                        return self._send(200, server.status())
                     if path == "/api/device":
                         server.set_device(str(req.get("device") or "auto"))
                         return self._send(200, server.status())

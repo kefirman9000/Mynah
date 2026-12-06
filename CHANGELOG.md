@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1
+- Other apps can now see and switch Mynah's voice engine (the Local AI Coding Manager has it in Settings → Voice). Your choice is remembered in the window too.
+- With Chatterbox Turbo, written actions from other apps like *laughs*, (sighs) or *clears throat* become real sounds.
+- The voice server reports which sound tags work, so apps only use them with Turbo.
+
 ## 1.5.0
 - ⚙️ Engine picker: Chatterbox, Chatterbox Turbo (faster) and Qwen3-TTS (newest; one-time extra install with install-qwen.bat).
 - 😄 Sound tags with Chatterbox Turbo: [laugh] [chuckle] [sigh] [gasp] [cough] [groan] [sniff] [shush] [clear throat]. Use the "Add sound" menu. Other engines skip them.
