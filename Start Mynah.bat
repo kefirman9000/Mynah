@@ -12,4 +12,4 @@ call setup.bat quiet
 if errorlevel 1 exit /b 1
 
 :launch
-start "" ".venv\Scripts\pythonw.exe" mynah.py
+start "" ".venv\Scripts\pythonw.exe" launch.py

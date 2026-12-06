@@ -68,7 +68,7 @@ You can also click **Check for updates** (top right), or double-click `update.ba
 - **A word is skipped or weird** — click that line under *Fix a line* and press **↻ Redo line** or **✎ Change words**.
 - **Record button says it can't use the mic** — Windows Settings > Privacy & security > Microphone > allow desktop apps; also check the right mic is the default.
 - **"aren't saved voices"** — a [Name] in your text doesn't match a saved voice. Check the spelling.
-- Error details are written to `log.txt` in this folder.
+- **Nothing happens when you start it** — double-click `Mynah (show errors).bat` to see what's wrong. Error details are also written to `log.txt` in this folder.
 
 ## Notes
 - Engine: [Chatterbox TTS](https://github.com/resemble-ai/chatterbox) by Resemble AI, MIT license — fine for monetized videos. It adds an inaudible watermark to what it makes.

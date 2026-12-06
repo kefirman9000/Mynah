@@ -1,16 +1,18 @@
 # torch / torchaudio are installed separately by install.bat (CUDA 12.8 build)
-# chatterbox-tts is installed with --no-deps; these are its runtime needs:
+# chatterbox-tts 0.1.7 is installed with --no-deps (its torch pin is too old for RTX 50);
+# these are its other requirements, matching its pyproject:
 numpy>=1.24,<2.0
 librosa==0.11.0
 s3tokenizer
-transformers==4.46.3
+transformers==5.2.0
 diffusers==0.29.0
 resemble-perth==1.0.1
 conformer==0.3.2
-safetensors
+safetensors==0.5.3
 huggingface_hub
 omegaconf
-pykakasi
+pykakasi==2.3.0
+spacy-pkuseg
 # app (window uses tkinter, built into Python)
 soundfile>=0.12.1
 sounddevice

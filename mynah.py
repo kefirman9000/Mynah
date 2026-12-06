@@ -66,9 +66,11 @@ def open_folder(path):
 
 # ------------------------------------------------------------------ widgets
 def big_button(parent, text, command, color=ACCENT, hover=ACCENT_DARK, font=FONT_BIG, **kw):
+    kw.setdefault("padx", 16)
+    kw.setdefault("pady", 8)
     b = tk.Button(parent, text=text, command=command, bg=color, fg="white",
                   activebackground=hover, activeforeground="white", relief="flat",
-                  font=font, cursor="hand2", bd=0, padx=16, pady=8, **kw)
+                  font=font, cursor="hand2", bd=0, **kw)
     b.base = color
     b.bind("<Enter>", lambda e: b.config(bg=hover) if str(b["state"]) != "disabled" and b.base == color else None)
     b.bind("<Leave>", lambda e: b.config(bg=b.base))
