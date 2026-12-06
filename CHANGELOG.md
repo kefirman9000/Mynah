@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.2
+- The background voice server (used by other apps) now answers straight away while it loads, and says what it's doing ("Downloading Chatterbox Turbo (first time only, about 2 GB)…"). Before, apps could only wait.
+- If the chosen engine can't load, the server reports why and falls back to Chatterbox, so your voices keep working (it used to just close). Details stay in log-server.txt.
+- Chatterbox Turbo is downloaded by Mynah itself (no Hugging Face account needed), with a fallback for networks that block Hugging Face's newer download method.
+
 ## 1.5.1
 - Other apps can now see and switch Mynah's voice engine (the Local AI Coding Manager has it in Settings → Voice). Your choice is remembered in the window too.
 - With Chatterbox Turbo, written actions from other apps like *laughs*, (sighs) or *clears throat* become real sounds.

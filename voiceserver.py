@@ -114,6 +114,7 @@ class VoiceServer:
         self._listener = None
         self.warming = None
         self.switching = None
+        self.load_error = ""
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -154,6 +155,33 @@ class VoiceServer:
                 return True
         return False
 
+    def load_in_background(self):
+        """Load the engine without blocking: apps can see progress ("Downloading…") and errors meanwhile.
+        If the chosen engine can't load, fall back to plain Chatterbox so voices still work."""
+        def run():
+            from engine import DEFAULT_ENGINE
+            try:
+                device = self.engine.load()
+            except Exception as e:  # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                first = self.engine.last_error or f"{type(e).__name__}: {e}"
+                if (self.engine.wanted or "") == DEFAULT_ENGINE:
+                    self.load_error = first
+                    return
+                try:
+                    print(f"[server] {first} -> falling back to {DEFAULT_ENGINE}")
+                    device = self.engine.load(DEFAULT_ENGINE)
+                    self.load_error = first + f" (using {DEFAULT_ENGINE} for now)"
+                except Exception as e2:  # noqa: BLE001
+                    traceback.print_exc()
+                    self.load_error = first + f"; {DEFAULT_ENGINE} failed too: {e2}"
+                    return
+            self.set_ready(device)
+            print(f"[server] ready on {device}")
+
+        threading.Thread(target=run, daemon=True).start()
+
     def set_ready(self, device):
         self.device = device
         self.ready = True
@@ -189,6 +217,7 @@ class VoiceServer:
         return {"app": "mynah", "version": self.version, "ready": self.ready, "loaded": loaded,
                 "engine": current, "engines": engines, "soundTags": SOUND_TAGS,
                 "tagsWork": current == "Chatterbox Turbo", "switching": self.switching,
+                "stage": self.engine.stage, "error": self.engine.last_error or self.load_error,
                 "device": self.engine.device if loaded else None, "prefer": self.engine.prefer or "auto",
                 "listenLoaded": self._listener is not None and self._listener.pipe is not None,
                 "warming": self.warming, "voices": Engine.list_voices(), "styles": list(STYLES),
@@ -282,11 +311,20 @@ class VoiceServer:
 
         def run():  # load the new one now, so the next line doesn't wait
             self.switching = name
+            self.load_error = ""
             try:
                 self.engine.load(name)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()
+                self.load_error = self.engine.last_error or f"{type(e).__name__}: {e}"
+                from engine import DEFAULT_ENGINE
+                if name != DEFAULT_ENGINE:
+                    try:
+                        self.engine.load(DEFAULT_ENGINE)
+                        self.load_error += f" (using {DEFAULT_ENGINE} for now)"
+                    except Exception:  # noqa: BLE001
+                        traceback.print_exc()
             finally:
                 self.switching = None
 
@@ -422,8 +460,6 @@ def run_background(idle_exit=0, prefer=None):
         print(f"[server] port {PORT} is busy (Mynah is probably already running): {srv.error}")
         return
     print(f"[server] listening on 127.0.0.1:{PORT}, loading the voice engine…")
-    device = eng.load()
-    srv.set_ready(device)
-    print(f"[server] ready on {device}")
+    srv.load_in_background()
     while True:
         time.sleep(3600)

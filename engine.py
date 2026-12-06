@@ -8,6 +8,7 @@ Engines:
 
 import copy
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -254,6 +255,8 @@ class Engine:
         self.prefer = None         # None (best available) or "cpu" / "cuda"
         self._conds = {}           # (engine, voice, exaggeration, *merged voices) -> prepared conditionals
         self.lock = threading.RLock()  # the window and the voice server take turns on the model
+        self.stage = ""            # what loading is doing right now (shown to other apps)
+        self.last_error = ""       # why the last load failed (shown to other apps)
 
     # ------------------------------------------------------------ model
     @property
@@ -304,10 +307,34 @@ class Engine:
             self.qwen = worker
         elif name == "Chatterbox Turbo":
             from chatterbox.tts_turbo import ChatterboxTurboTTS
-            self.model = ChatterboxTurboTTS.from_pretrained(device=device)
+            # Download it ourselves (no Hugging Face account needed, and we can say what's happening),
+            # then load it from the downloaded folder.
+            path = self._turbo_files()
+            self.stage = f"Loading Chatterbox Turbo on the {'graphics card' if device == 'cuda' else 'processor'}…"
+            self.model = ChatterboxTurboTTS.from_local(path, device)
         else:
             from chatterbox.tts import ChatterboxTTS
+            self.stage = f"Loading Chatterbox on the {'graphics card' if device == 'cuda' else 'processor'}…"
             self.model = ChatterboxTTS.from_pretrained(device=device)
+
+    def _turbo_files(self):
+        """Chatterbox Turbo's model files (downloaded once, about 2 GB)."""
+        from huggingface_hub import snapshot_download
+
+        kw = dict(repo_id="ResembleAI/chatterbox-turbo", token=os.environ.get("HF_TOKEN") or None,
+                  allow_patterns=["*.safetensors", "*.json", "*.txt", "*.pt", "*.model"])
+        try:
+            return snapshot_download(local_files_only=True, **kw)
+        except Exception:  # noqa: BLE001 - not downloaded yet
+            pass
+        self.stage = "Downloading Chatterbox Turbo (first time only, about 2 GB)…"
+        try:
+            return snapshot_download(**kw)
+        except Exception as e:  # noqa: BLE001
+            if "xet" in str(e).lower():  # some networks block Hugging Face's newer download method
+                os.environ["HF_HUB_DISABLE_XET"] = "1"
+                return snapshot_download(**kw)
+            raise
 
     def load(self, name=None, prefer=None):
         """Load one engine (unloading the previous one to free the graphics card).
@@ -323,15 +350,22 @@ class Engine:
                                "then pick it again.")
         with self.lock:
             self.unload()
+            self.stage, self.last_error = f"Starting {name}…", ""
             device = self._pick_device(prefer)
             try:
-                self._load_model(name, device)
-            except Exception as e:  # noqa: BLE001  - not enough graphics memory: fall back to the processor
-                if device != "cuda" or "out of memory" not in str(e).lower():
-                    raise
-                self.unload()
-                device = "cpu"
-                self._load_model(name, device)
+                try:
+                    self._load_model(name, device)
+                except Exception as e:  # noqa: BLE001  - not enough graphics memory: fall back to the processor
+                    if device != "cuda" or "out of memory" not in str(e).lower():
+                        raise
+                    self.unload()
+                    device = "cpu"
+                    self._load_model(name, device)
+            except Exception as e:
+                self.last_error = f"{name} couldn't load: {type(e).__name__}: {e}"
+                self.stage = ""
+                raise
+            self.stage = ""
             self.engine_name = name
             self.wanted = name
             self.device = device
