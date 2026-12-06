@@ -20,6 +20,7 @@ import numpy as np
 
 import audiofx
 import updater
+import voiceserver
 from engine import AUDIO_TYPES, OUTPUT_DIR, STYLES, TEMP_DIR, Engine, convert_audio
 from mynah_classic import READ_ALOUD, REC_MAX, REC_SR, open_folder, play_wav, stop_audio
 
@@ -328,7 +329,12 @@ class MainWindow(*_BASE):
                             "just leave it open.")
         self.progress.configure(mode="indeterminate")
         self.progress.start()
-        self.run_bg(self._load_engine)
+        # Let other apps on this PC (like the Local AI Coding Manager) use these voices.
+        self.voice_server = voiceserver.VoiceServer(
+            self.engine, updater.local_version(),
+            on_request=lambda who: self.events.put(("server_request", who)))
+        self.server_on = False
+        self.run_bg(self._start_server_and_engine)
         self.after(100, self.poll)
         self.after(1500, self.check_updates)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -629,6 +635,10 @@ class MainWindow(*_BASE):
             self.voice_var.set(voices[0] if voices else "(no voices yet)")
 
     # ============================================================ engine
+    def _start_server_and_engine(self):
+        self.server_on = self.voice_server.take_over()
+        self._load_engine()
+
     def _load_engine(self):
         try:
             device = self.engine.load()
@@ -640,6 +650,8 @@ class MainWindow(*_BASE):
     def on_loaded(self, device):
         self.stop_spinner()
         self.set_busy(False)
+        if self.server_on:
+            self.voice_server.set_ready(device)
         if device == "cuda":
             self.set_status("✅ Ready! (using your graphics card)", OK_TEXT)
         else:
@@ -654,6 +666,10 @@ class MainWindow(*_BASE):
 
     def on_status(self, msg):
         self.set_status(msg)
+
+    def on_server_request(self, who):
+        if not self.busy:
+            self.set_status(f"🔌 Speaking for another app ({who})…")
 
     # ============================================================ updates
     def check_updates(self, manual=False):

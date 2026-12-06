@@ -3,6 +3,7 @@
 import json
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 
@@ -70,6 +71,7 @@ class Engine:
         self.model = None
         self.device = None
         self._conds = {}   # (voice, exaggeration) -> prepared conditionals
+        self.lock = threading.RLock()  # the window and the voice server take turns on the model
 
     # ------------------------------------------------------------ model
     def load(self):
@@ -234,8 +236,8 @@ class Engine:
         import torch
 
         exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
-        self._use_voice(voice, exag)
-        with torch.inference_mode():
+        with self.lock, torch.inference_mode():
+            self._use_voice(voice, exag)
             wav = self.model.generate(text, exaggeration=exag, cfg_weight=cfg, temperature=temp)
         return wav.squeeze(0).detach().cpu().numpy().astype(np.float32)
 

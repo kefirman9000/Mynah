@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+- 🔌 Other apps can now speak with your voices. While Mynah is open, apps on this PC (like the Local AI Coding Manager, which can read its chat replies aloud) can use your saved voices. Nothing is reachable from the internet or from websites.
+- New "Mynah voice server.bat" starts just the voice engine with no window. Opening Mynah takes over from it, so the engine is only loaded once.
+- The window and other apps take turns on the voice engine, so they never get in each other's way.
+
 ## 1.2.0
 - 🎨 New modern window: rounded cards, cleaner layout, Light / Dark / System theme.
 - 📥 Drag and drop: drop audio files anywhere on the window to make a voice, or a .txt / .srt file to load text.

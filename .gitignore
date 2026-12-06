@@ -6,3 +6,4 @@ log.txt
 __pycache__/
 *.pyc
 *.new
+log-server.txt

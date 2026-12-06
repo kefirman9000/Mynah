@@ -55,6 +55,13 @@ Start a line with a saved voice's name in square brackets. The **👥 Add speake
 
 Lines without a name are read by the previous speaker (or by the voice picked in step 1 if no name has come up yet). Names don't care about upper/lower case.
 
+## Use your voices in other apps
+While Mynah is open, other apps on this PC can speak with your saved voices. The **Local AI Coding Manager** uses this to read its chat replies aloud: pick a 🐦 voice in its Chat page.
+
+Don't want the Mynah window open? Double-click **`Mynah voice server.bat`** to start just the voice engine in the background (the Local AI Coding Manager can also start it for you). If you open Mynah later, it takes over from the background one.
+
+It only listens on this computer (127.0.0.1, port 47830); websites and other computers can't use it.
+
 ## Look
 
 Switch between **Light**, **Dark** or **System** theme at the top right. If the modern window ever fails to start on your PC, Mynah automatically opens the classic window instead.

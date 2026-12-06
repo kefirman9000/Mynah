@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
-LOG = APP_DIR / "log.txt"
+LOG = APP_DIR / ("log-server.txt" if "--server" in sys.argv else "log.txt")
 
 
 def open_log():
@@ -57,6 +57,23 @@ def main():
     if sys.stdout is None or sys.stderr is None or "--console" not in sys.argv:
         sys.stdout = sys.stderr = log
     faulthandler.enable(log)  # also records hard crashes (e.g. a broken GPU driver)
+
+    if "--server" in sys.argv:
+        # No window: just the voice server for other apps (started by the Local AI Coding Manager).
+        idle = 0
+        if "--idle-exit" in sys.argv:
+            try:
+                idle = int(sys.argv[sys.argv.index("--idle-exit") + 1])
+            except (IndexError, ValueError):
+                idle = 0
+        try:
+            import voiceserver
+            voiceserver.run_background(idle)
+        except BaseException:  # noqa: BLE001
+            log.write("\n" + traceback.format_exc())
+            log.flush()
+            sys.exit(1)
+        return
 
     try:
         window = None
