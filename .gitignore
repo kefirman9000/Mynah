@@ -1,0 +1,8 @@
+.venv/
+voices/
+outputs/
+temp/
+log.txt
+__pycache__/
+*.pyc
+*.new

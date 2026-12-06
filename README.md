@@ -1,0 +1,57 @@
+# Mynah 🐦
+
+Make any voice say anything. Give it a few audio clips of someone talking, type some text, press **SPEAK**. Runs entirely on your PC — no accounts, no internet needed after setup.
+
+## Download
+
+Click the green **Code** button on GitHub, then **Download ZIP**, and unzip it anywhere (e.g. your Documents folder).
+(Or, with git: `git clone https://github.com/kefirman9000/mynah`)
+
+## How to start
+
+1. Install **Python 3.11** from https://www.python.org/downloads/ — on the first installer screen, tick **"Add python.exe to PATH"**.
+2. Double-click **`Start Mynah.bat`**.
+   - The first time, a black window sets everything up (5–10 minutes, only once).
+   - Then the Mynah window opens. The very first start also downloads the voice engine (a few GB) — leave it open until it says **Ready**.
+
+After that, just double-click `Start Mynah.bat` whenever you want to use it.
+
+## How to use
+
+1. **Choose a voice**
+   - **🎤 Record** — read the short text on screen into your mic (about 15 seconds), click **Listen** to check, then **Use this** and give it a name.
+   - **📁 From files** — pick one or more audio files of ONE person talking (10–20 seconds total, no music or background noise).
+   - Click **▶ Hear it** to check a saved voice.
+2. **Type what it should say** — any length. Pick a speaking style if you like (Normal, Calm, Expressive, Very dramatic).
+3. **Press SPEAK** — it plays automatically and is saved as **MP3** or **WAV** (pick next to *File type*). Use **💾 Save as…** to put a copy somewhere else, or **📂 Open folder** to see everything you've made.
+
+### Conversations with several voices
+Start a line with a saved voice's name in square brackets. The **👥 Add speaker** button types it for you (pick the voice in step 1, then click it).
+
+```
+[Mike] Hey Sarah, did you see the new video?
+[Sarah] I did! The voices sounded so real.
+[Mike] That's because they're ours.
+```
+
+Lines without a name are read by the previous speaker (or by the voice picked in step 1 if no name has come up yet). Names don't care about upper/lower case.
+
+## Updating
+
+Mynah checks for updates when it starts. If there's a new version, a yellow bar appears at the top. Click **⬇ Update now**, then restart. Your voices and saved audio are kept. If new packages are needed, they install automatically the next time you start it.
+
+You can also click **Check for updates** (top right), or double-click `update.bat` if the app won't start.
+
+## If something goes wrong
+- **It says "running on the CPU"** — update your NVIDIA driver, then double-click `setup.bat` and start again.
+- **"Setup isn't finished"** — double-click `setup.bat`, wait for "Setup finished", start again.
+- **The voice doesn't sound like the person** — use cleaner clips (just talking, no music/echo), about 10–20 seconds total.
+- **A word is skipped or weird** — press SPEAK again (every take is a little different) or reword the sentence.
+- **Record button says it can't use the mic** — Windows Settings > Privacy & security > Microphone > allow desktop apps; also check the right mic is the default.
+- **"aren't saved voices"** — a [Name] in your text doesn't match a saved voice. Check the spelling.
+- Error details are written to `log.txt` in this folder.
+
+## Notes
+- Engine: [Chatterbox TTS](https://github.com/resemble-ai/chatterbox) by Resemble AI, MIT license — fine for monetized videos. It adds an inaudible watermark to what it makes.
+- Your voices are kept in `voices/`, your results in `outputs/`.
+- Only clone voices you own or have permission to use.
