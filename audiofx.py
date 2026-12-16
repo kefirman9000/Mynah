@@ -426,6 +426,23 @@ def apply_preset(y, sr, name):
 
 def median_f0(y, sr, max_seconds=60):
     """The typical speaking pitch (Hz) of a voice, or None: the median pitch of the voiced, louder frames."""
+    st = f0_stats(y, sr, max_seconds)
+    return st[0] if st else None
+
+
+def f0_track(y, sr, hop=256):
+    """Pitch per frame (Hz, 0 where unvoiced or quiet) with the frame hop."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    f0 = librosa.yin(y, fmin=60, fmax=500, sr=sr, frame_length=1024, hop_length=hop)
+    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=hop)[0][: len(f0)]
+    f0 = f0[: len(rms)]
+    loud = rms > max(float(np.percentile(rms, 90)) * 0.25, 1e-4)
+    return np.where(loud & (f0 > 62) & (f0 < 490), f0, 0.0)
+
+
+def f0_stats(y, sr, max_seconds=60):
+    """(median pitch in Hz, how much the pitch moves: spread in semitones) of a voice, or None."""
     import librosa
     y = np.asarray(y, dtype=np.float32).reshape(-1)
     if len(y) > max_seconds * sr:  # long clips: a few slices from across it are plenty
@@ -441,7 +458,88 @@ def median_f0(y, sr, max_seconds=60):
     good = f0[loud & (f0 > 62) & (f0 < 490)]
     if len(good) < 20:
         return None
-    return float(np.median(good))
+    med = float(np.median(good))
+    semis = 12 * np.log2(good / med)
+    spread = float(np.percentile(semis, 90) - np.percentile(semis, 10)) / 2
+    return med, spread
+
+
+def scale_intonation(y, sr, factor, median=None):
+    """Make the pitch move more (factor > 1) or less (< 1) around the speaker's usual pitch,
+    keeping the timing: short overlapping windows, each moved by its own amount."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if abs(factor - 1) < 0.05 or len(y) < sr // 2:
+        return y
+    hop = 256
+    track = f0_track(y, sr, hop)
+    voiced = track[track > 0]
+    if len(voiced) < 20:
+        return y
+    med = median or float(np.median(voiced))
+    win, step = int(0.3 * sr), int(0.15 * sr)
+    w = np.hanning(win).astype(np.float32)
+    out, norm = np.zeros(len(y) + win, np.float32), np.zeros(len(y) + win, np.float32)
+    for s in range(0, len(y), step):
+        seg = y[s:s + win]
+        if len(seg) < 64:
+            break
+        fr = track[s // hop:(s + len(seg)) // hop + 1]
+        fr = fr[fr > 0]
+        semis = 0.0
+        if len(fr) >= 3:
+            semis = float(np.clip(12 * np.log2(np.median(fr) / med) * (factor - 1), -7, 7))
+        seg2 = librosa.effects.pitch_shift(seg, sr=sr, n_steps=semis) if abs(semis) > 0.15 else seg
+        ww = w[: len(seg)]
+        out[s:s + len(seg)] += seg2[: len(seg)] * ww
+        norm[s:s + len(seg)] += ww
+    return (out[: len(y)] / np.maximum(norm[: len(y)], 1e-3)).astype(np.float32)
+
+
+def voice_quality(y, sr):
+    """How good a clip is for making a voice: {"score" 1-5, "issues": [...], "good": [...], "stats": {...}}."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    issues, good, score = [], [], 5.0
+    if len(y) < sr * 0.5:
+        return {"score": 1, "issues": ["Almost no sound in it."], "good": [], "stats": {}}
+    hop = 512
+    rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=hop)[0]
+    db = 20 * np.log10(np.maximum(rms, 1e-6))
+    speech_db, floor_db = float(np.percentile(db, 90)), float(np.percentile(db, 10))
+    snr = speech_db - floor_db
+    talking = float(np.sum(db > speech_db - 20) * hop / sr)
+    clipped = float(np.mean(np.abs(y) > 0.985))
+    roll = librosa.feature.spectral_rolloff(y=y, sr=sr, roll_percent=0.99)[0]
+    band = float(np.median(roll[db > speech_db - 20])) if np.any(db > speech_db - 20) else 0.0
+    flat_pause = librosa.feature.spectral_flatness(y=y, hop_length=hop)[0][: len(db)]
+    pauses = db < floor_db + 6
+    pause_flat = float(np.median(flat_pause[pauses])) if np.any(pauses) else 1.0
+    if talking < 5:
+        score -= 2.5 if talking < 3 else 1.5; issues.append(f"Short: about {talking:.0f} s of talking. 10–20 s of one person sounds best.")
+    elif talking < 9:
+        score -= 0.5; issues.append(f"A little short ({talking:.0f} s of talking): 10–20 s is best.")
+    else:
+        good.append(f"{talking:.0f} s of talking")
+    if snr < 18:
+        score -= 1.5; issues.append("Noisy background: tick 🧹 Clean up, or use a quieter recording.")
+    elif snr < 28:
+        score -= 0.5; issues.append("Some background noise: 🧹 Clean up helps.")
+    else:
+        good.append("quiet background")
+    if pause_flat < 0.02 and snr < 35:
+        score -= 1; issues.append("There seems to be music or other sounds behind the voice.")
+    if clipped > 0.002:
+        score -= 1; issues.append("Too loud in places (distorted): record a little further from the mic.")
+    if band and band < 5500:
+        score -= 1; issues.append("Muffled or phone-quality sound: a better mic or source will sound clearer.")
+    elif band:
+        good.append("clear sound")
+    if speech_db < -38:
+        score -= 0.5; issues.append("Very quiet recording.")
+    score = int(max(1, min(5, round(score))))
+    return {"score": score, "issues": issues, "good": good,
+            "stats": {"talking": round(talking, 1), "snr": round(snr, 1), "band": round(band), "clipped": round(clipped, 4)}}
 
 
 def speed_pitch(y, sr, speed=1.0, semitones=0.0):

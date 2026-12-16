@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.11.0
+- 🎭 Voice changer:
+  - **🗣 Match the voice's intonation** (an on/off option, remembered): makes the pitch move as much as the new voice's does, livelier or flatter, so a monotone speaker re-voiced as an animated voice sounds animated too. It works with 🎯 Match the natural pitch.
+  - **🔁 Before / after**: after CONVERT, plays the first seconds of the original, then the same seconds in the new voice, at the same loudness.
+  - **📚 Batch convert…**: pick many clips and they're all re-voiced with the same voice and knobs, one after another, into your outputs folder (✖ Stop batch stops after the current clip).
+- 🔍 **Voice quality check**: when you make a voice, Mynah rates the clip (★ to ★★★★★: how much talking, background noise, music behind the voice, distortion, muffled sound) and gives tips if it could be better. There's an on/off option under "Choose a voice", and a 🔍 button to check any voice.
+- Sound board: **⌨ Hotkeys in other apps** (Ctrl+Alt+1–0 plays pads, R random pad, S auto-play, L live, M mute, H hold music; on/off switch) and **🔇 Mute** for the live mic.
+
 ## 1.10.2
 - 🎭 Voice changer: **🎯 Match the voice's natural pitch** (on by default). Mynah measures the speaker's usual pitch in your clip and the new voice's usual pitch (from its reference clip), then moves the speech to that pitch *before* changing the voice. A man's clip re-voiced as a woman's voice (or the other way round) now sounds like that person, not like them speaking at someone else's pitch. The **Pitch** knob still fine-tunes on top. After converting, the status line shows what it did, e.g. "pitch matched: 110 Hz → 205 Hz (+10.9 semitones)". Turning it on or off needs a new CONVERT. Your choice is remembered.
 

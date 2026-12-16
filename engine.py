@@ -1045,10 +1045,25 @@ class Engine:
         return out
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
-                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False}
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False}
+
+    @classmethod
+    def voice_quality(cls, voice):
+        """How good a saved voice's reference clip is (see audiofx.voice_quality)."""
+        import soundfile as sf
+
+        import audiofx
+        y, sr = sf.read(str(cls.reference_path(voice)), dtype="float32", always_2d=False)
+        if getattr(y, "ndim", 1) > 1:
+            y = y.mean(axis=1)
+        return audiofx.voice_quality(y, sr)
 
     def voice_f0(self, voice):
-        """The natural speaking pitch (Hz) of a saved voice, from its reference clip (remembered)."""
+        st = self.voice_pitch(voice)
+        return st[0] if st else None
+
+    def voice_pitch(self, voice):
+        """(natural speaking pitch in Hz, pitch spread in semitones) of a saved voice, from its reference clip (remembered)."""
         import soundfile as sf
 
         import audiofx
@@ -1059,10 +1074,10 @@ class Engine:
             y, sr = sf.read(str(ref), dtype="float32", always_2d=False)
             if getattr(y, "ndim", 1) > 1:
                 y = y.mean(axis=1)
-            memo[key] = audiofx.median_f0(y, sr)
+            memo[key] = audiofx.f0_stats(y, sr)
         return memo[key]
 
-    def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False):
+    def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False):
         """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
 
         Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
@@ -1077,7 +1092,7 @@ class Engine:
         src = Path(src)
         mtime = src.stat().st_mtime if src.exists() else 0
         key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
-               bool(clean), start, end, bool(match))
+               bool(clean), start, end, bool(match), bool(style))
         cache = getattr(self, "_vc_cache", None)
         if cache and cache["key"] == key:
             return cache
@@ -1097,6 +1112,15 @@ class Engine:
             say("Cleaning up background noise…")
             voice_in[a:b] = audiofx.clean_noise(voice_in[a:b], REF_SR)[: b - a]
         match_info = None
+        if style:
+            # How much the pitch moves (a lively speaker vs a flat one), like the target voice.
+            src_st, ref_st = audiofx.f0_stats(voice_in[a:b], REF_SR), self.voice_pitch(voice)
+            if src_st and ref_st and src_st[1] > 0.3:
+                k = float(np.clip(ref_st[1] / src_st[1], 0.5, 2.0))
+                if abs(k - 1) >= 0.08:
+                    say(f"Matching how the voice's pitch moves ({'livelier' if k > 1 else 'flatter'})…")
+                    voice_in[a:b] = audiofx.scale_intonation(voice_in[a:b], REF_SR, k, src_st[0])[: b - a]
+                    match_info = {"style": k}
         if match:
             # Shift the speech to the target voice's natural pitch first, so the voice changer
             # rebuilds it at that pitch (with the target's own timbre), instead of the speaker's.
@@ -1104,7 +1128,7 @@ class Engine:
             src_f0, ref_f0 = audiofx.median_f0(voice_in[a:b], REF_SR), self.voice_f0(voice)
             if src_f0 and ref_f0:
                 semis = float(np.clip(12 * np.log2(ref_f0 / src_f0), -12, 12))
-                match_info = {"src": src_f0, "ref": ref_f0, "semis": semis}
+                match_info = {**(match_info or {}), "src": src_f0, "ref": ref_f0, "semis": semis}
                 if abs(semis) >= 0.4:
                     say(f"Moving the speech {semis:+.1f} semitones to the voice's pitch…")
                     voice_in[a:b] = audiofx.speed_pitch(voice_in[a:b], REF_SR, 1.0, semis)[: b - a]
@@ -1214,10 +1238,30 @@ class Engine:
         src = Path(src)
         if not self.reference_path(voice).exists():
             raise ValueError(f"Voice “{voice}” is missing.")
-        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, o["match"])
+        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, o["match"], o["style"])
         say("Adding the finishing touches…")
         out = self._vc_render(c, o)
         return self._vc_save(c, out, out_kind, fmt, say)
+
+    def compare_convert(self, opts, seconds=5.0):
+        """Before / after: a few seconds of the original, a short gap, then the same seconds in the new voice."""
+        c = getattr(self, "_vc_cache", None)
+        if not c:
+            raise ValueError("Convert a clip first.")
+        o = {**self.VC_DEFAULTS, **(opts or {})}
+        nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)
+        first = c["a"] + (int(nz[0]) if len(nz) else 0)
+        win = (max(c["a"], first - int(0.2 * REF_SR)), min(c["b"], first + int(seconds * REF_SR)))
+        new = self._vc_render(c, o, window=win)
+        import audiofx
+        old = c["orig"][win[0]:win[1]].astype(np.float32)
+        lo, ln = audiofx.measure_lufs(old, REF_SR), audiofx.measure_lufs(new, REF_SR)
+        if lo is not None and ln is not None:
+            old = old * float(10 ** ((ln - lo) / 20))  # the same loudness, so only the voice differs
+        gap = np.zeros(int(0.6 * REF_SR), np.float32)
+        both = np.concatenate([old, gap, new]).astype(np.float32)
+        both = both / max(1.0, float(np.max(np.abs(both))) / 0.95)
+        return write_audio(TEMP_DIR / "convert_compare.wav", both, REF_SR)
 
     def _vc_save(self, c, out, out_kind, fmt, say=None):
         say = say or (lambda m: None)
@@ -1226,9 +1270,11 @@ class Engine:
         preview = write_audio(TEMP_DIR / "convert_result.wav", out, REF_SR)
         base = re.sub(r'[<>:"/\\|?*]+', "_", f"{src.stem} - {voice}")
         notes = []
-        m = c.get("match")
-        if m:
+        m = c.get("match") or {}
+        if "semis" in m:
             notes.append(f"pitch matched: {m['src']:.0f} Hz → {m['ref']:.0f} Hz ({m['semis']:+.1f} semitones)")
+        if "style" in m:
+            notes.append(f"intonation {'livelier' if m['style'] > 1 else 'flatter'} ×{m['style']:.2f}")
         if (c["a"], c["b"]) != (0, len(c["orig"])):
             notes.append(f"changed {fmt_secs(c['a'] / REF_SR)}–{fmt_secs(c['b'] / REF_SR)}")
         if out_kind == "audio":
@@ -1250,8 +1296,8 @@ class Engine:
         if not c:
             raise ValueError("Convert a clip first.")
         o = {**self.VC_DEFAULTS, **(opts or {})}
-        if bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8] or bool(o["match"]) != c["key"][8]:
-            raise ValueError("Clean-up, matching the pitch and the part to change need a new CONVERT.")
+        if bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8] or (bool(o["match"]), bool(o["style"])) != c["key"][8:10]:
+            raise ValueError("Clean-up, matching the pitch or intonation, and the part to change need a new CONVERT.")
         out = self._vc_render(c, o)
         if replace and Path(replace).exists():
             Path(replace).unlink(missing_ok=True)
@@ -1269,7 +1315,7 @@ class Engine:
                 return False
             if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
                 return False
-            return (c["key"][5] == bool(o["clean"]) and c["key"][8:9] == (bool(o["match"]),)
+            return (c["key"][5] == bool(o["clean"]) and c["key"][8:10] == (bool(o["match"]), bool(o["style"]))
                     and (partial or c["key"][6:8] == (o["start"], o["end"])))
         c = getattr(self, "_vc_cache", None)
         if not fits(c, False):
@@ -1281,7 +1327,7 @@ class Engine:
                 if o["end"] is not None:
                     end = min(o["end"], end)
                 full = getattr(self, "_vc_cache", None)
-                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, o["match"])
+                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, o["match"], o["style"])
                 self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
                 self._vc_preview_cache = c
         nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)

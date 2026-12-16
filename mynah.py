@@ -1003,8 +1003,13 @@ class ConvertScreen(ctk.CTkFrame):
         ctk.CTkCheckBox(k, text="🎯  Match the voice's natural pitch (needs a new CONVERT)",
                         variable=self.match_var, font=f["body"], text_color=TEXT,
                         command=lambda: save_settings(vc_match_pitch=bool(self.match_var.get()))).pack(anchor="w", pady=2)
+        self.style_var = tk.BooleanVar(value=app.settings.get("vc_match_style", False))
+        ctk.CTkCheckBox(k, text="🗣  Match the voice's intonation too (needs a new CONVERT)",
+                        variable=self.style_var, font=f["body"], text_color=TEXT,
+                        command=lambda: save_settings(vc_match_style=bool(self.style_var.get()))).pack(anchor="w", pady=2)
         ctk.CTkLabel(k, text="Moves the speech to the new voice's usual pitch first (a deep voice stays deep, a high "
-                             "voice stays high), so it sounds more like that voice. Pitch above fine-tunes it.",
+                             "voice stays high), so it sounds more like that voice. Pitch above fine-tunes it. Intonation: makes the "
+                             "pitch move as much as the new voice's does (livelier or flatter).",
                      font=f["small"], text_color=MUTED, justify="left", anchor="w", wraplength=460).pack(fill="x", padx=(28, 0))
         ctk.CTkCheckBox(k, text="🧹  Clean up background noise first (needs a new CONVERT)",
                         variable=self.clean_var, font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
@@ -1055,10 +1060,14 @@ class ConvertScreen(ctk.CTkFrame):
         self.play_btn = app.soft_button(res, "▶  Play", self.play, width=80)
         self.open_btn = app.soft_button(res, "🎬  Open video", self.open_result, width=120)
         self.save_btn = app.soft_button(res, "💾  Save as…", self.save_as, width=110)
-        for w in (self.apply_btn, self.play_btn, self.open_btn, self.save_btn):
+        self.ab_btn = app.soft_button(res, "🔁  Before / after", self.compare, width=140)
+        for w in (self.apply_btn, self.play_btn, self.ab_btn, self.open_btn, self.save_btn):
             w.pack(side="left", padx=(0, 8))
-        app.soft_button(r, "📂  Open outputs folder", lambda: open_folder(OUTPUT_DIR),
-                        width=180).pack(anchor="w", pady=(8, 0))
+        brow = ctk.CTkFrame(r, fg_color="transparent")
+        brow.pack(fill="x", pady=(8, 0))
+        app.soft_button(brow, "📂  Open outputs folder", lambda: open_folder(OUTPUT_DIR), width=180).pack(side="left")
+        self.batch_btn = app.soft_button(brow, "📚  Batch convert…", self.batch, width=160)
+        self.batch_btn.pack(side="left", padx=8)
         self._show_result_buttons()
         self._out_changed()
 
@@ -1083,7 +1092,7 @@ class ConvertScreen(ctk.CTkFrame):
 
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
-        o.update(match=self.match_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
+        o.update(match=self.match_var.get(), style=self.style_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
                  even=self.loud_var.get())
         return o
 
@@ -1114,7 +1123,7 @@ class ConvertScreen(ctk.CTkFrame):
 
     def _show_result_buttons(self):
         state = "normal" if self.result else "disabled"
-        for w in (self.apply_btn, self.play_btn, self.save_btn):
+        for w in (self.apply_btn, self.play_btn, self.save_btn, self.ab_btn):
             w.configure(state=state)
         is_mp4 = bool(self.result) and Path(self.result[0]).suffix.lower() == ".mp4"
         self.open_btn.configure(state="normal" if is_mp4 else "disabled")
@@ -1204,6 +1213,77 @@ class ConvertScreen(ctk.CTkFrame):
             self.progress.configure(mode="indeterminate")
             self.progress.start()
             self.set_status("Starting… (the first time, the voice changer downloads about 1 GB)")
+
+    def compare(self):
+        """▶ The first seconds of the original, then the same seconds in the new voice."""
+        if not self.result:
+            return
+        opts = self.opts()
+        eng = self.app.engine
+
+        def done(ok, res):
+            if not ok:
+                return self.set_status(f"❌ {res}", ERR_TEXT)
+            self.set_status("🔁 Playing: before… then after.", OK_TEXT)
+            play_wav(res)
+        run_job(self.app, lambda: eng.compare_convert(opts), done, "Making a before / after…")
+
+    def batch(self):
+        """Convert many clips at once with the same voice and knobs."""
+        if getattr(self, "_batching", False):
+            self.batch_stop = True
+            self.set_status("Stopping after this clip…", WARN_TEXT)
+            return
+        voice = self.voice_var.get()
+        if voice not in Engine.list_voices():
+            return self.set_status("Pick the new voice first.", WARN_TEXT)
+        types = " ".join(f"*{t}" for t in VOICE_SOURCE_TYPES)
+        files = filedialog.askopenfilenames(title="Clips to convert", filetypes=[("Video and audio", types), ("All files", "*.*")])
+        if not files:
+            return
+        kind, fmt, opts = ("video" if self.out_var.get() == "Video (MP4)" else "audio"), self.fmt_var.get(), self.opts()
+        eng, files = self.app.engine, list(files)
+        self._batching, self.batch_stop = True, False
+        self.batch_btn.configure(text="✖  Stop batch")
+
+        def say(m):
+            self.app.events.put(("call", lambda: self.set_status(m)))
+
+        def work():
+            done_files, failed = [], []
+            for i, f in enumerate(files, 1):
+                if self.batch_stop:
+                    break
+                tag = f"[{i} of {len(files)}] {Path(f).name}: "
+                try:
+                    out, _prev, _notes = eng.convert_media(f, voice, opts, kind, fmt, lambda m, t=tag: say(t + m),
+                                                           lambda: self.batch_stop)
+                    done_files.append(str(out))
+                except InterruptedError:
+                    break
+                except Exception as e:  # noqa: BLE001
+                    traceback.print_exc()
+                    failed.append(f"{Path(f).name} ({e})")
+            return done_files, failed
+
+        def done(ok, res):
+            self._batching = False
+            self.batch_btn.configure(text="📚  Batch convert…")
+            self.progress.stop(); self.progress.configure(mode="determinate"); self.progress.set(1 if ok else 0)
+            if not ok:
+                return self.set_status(f"❌ {res}", ERR_TEXT)
+            made, failed = res
+            msg = f"✅ Batch done: {len(made)} of {len(files)} clips converted into your outputs folder."
+            if failed:
+                msg += " Couldn't do: " + "; ".join(failed[:3]) + ("…" if len(failed) > 3 else "")
+            self.set_status(msg, OK_TEXT if not failed else WARN_TEXT)
+            self.app.set_status(f"🎭 Batch: {len(made)} clips re-voiced as {voice}.", OK_TEXT)
+        if run_job(self.app, work, done, f"Batch: changing the voice in {len(files)} clips…"):
+            self.progress.configure(mode="indeterminate"); self.progress.start()
+        else:
+            self._batching = False
+            self.batch_btn.configure(text="📚  Batch convert…")
+            self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
 
     def _ready_to_go(self):
         """The picked voice if a clip and voice are ready, else None (with a message)."""
@@ -1562,6 +1642,7 @@ class MainWindow(*_BASE):
                                             text_color=TEXT, dynamic_resizing=False)
         self.voice_menu.pack(side="left")
         self.soft_button(row, "▶  Hear it", self.hear_voice, width=100).pack(side="left", padx=8)
+        self.soft_button(row, "🔍", self.check_quality, width=40).pack(side="left", padx=(0, 8))
         self.soft_button(row, "📝", self.edit_transcript, width=40).pack(side="left")
         self.soft_button(row, "🗑", self.delete_voice, width=40).pack(side="left")
 
@@ -1588,6 +1669,11 @@ class MainWindow(*_BASE):
         self.clean_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(b, text="🧹  Clean up background noise (recommended)", variable=self.clean_var,
                         font=self.fonts["body"], text_color=TEXT).pack(anchor="w", pady=(10, 0))
+        self.quality_var = tk.BooleanVar(value=self.settings.get("check_quality", True))
+        ctk.CTkCheckBox(b, text="🔍  Check the quality of new voices (and tips if it could be better)",
+                        variable=self.quality_var, font=self.fonts["body"], text_color=TEXT,
+                        command=lambda: (self.settings.__setitem__("check_quality", bool(self.quality_var.get())),
+                                         save_settings(check_quality=bool(self.quality_var.get())))).pack(anchor="w", pady=(4, 0))
 
     # ============================================================ 2. text
     def _build_text(self, parent):
@@ -2188,7 +2274,14 @@ class MainWindow(*_BASE):
             except Exception:  # noqa: BLE001 - fall back to the usual way
                 traceback.print_exc()
         result = self.engine.create_voice(name, files, clean=clean, extra_info=extra, progress=say)
-        self.events.put(("voice_made", result))
+        q = None
+        if self.settings.get("check_quality", True):
+            try:
+                say("Checking the voice's quality…")
+                q = Engine.voice_quality(result[0])
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+        self.events.put(("voice_made", (*result, q)))
 
     def on_many_people(self, data):
         name, path, clean = data
@@ -2198,14 +2291,43 @@ class MainWindow(*_BASE):
         self.merge_screen.start_with(path, name, clean)
 
     def on_voice_made(self, result):
-        name, secs, notes = result
+        name, secs, notes = result[:3]
+        q = result[3] if len(result) > 3 else None
         self.stop_spinner()
         self.set_busy(False)
         self.refresh_voices(select=name)
         tip = "  Tip: a bit more audio (10–20 s) usually sounds better." if secs < 6 else ""
         extra = f" — {', '.join(notes)}" if notes else ""
-        self.set_status(f"✅ Voice “{name}” saved ({secs:.0f} s of audio{extra}).{tip}  Click ▶ Hear it to check.",
-                        OK_TEXT)
+        self.set_status(f"✅ Voice “{name}” saved ({secs:.0f} s of audio{extra}).{tip}  Click ▶ Hear it to check."
+                        + (f"  Quality: {'★' * q['score']}{'☆' * (5 - q['score'])}" if q else ""), OK_TEXT)
+        if q and q["score"] <= 3 and q["issues"]:
+            self.after(300, lambda: self.show_quality(name, q))
+
+    def show_quality(self, name, q):
+        stars = "★" * q["score"] + "☆" * (5 - q["score"])
+        lines = [f"Voice quality: {stars}  ({q['score']} of 5)", ""]
+        if q["good"]:
+            lines.append("Good: " + ", ".join(q["good"]) + ".")
+        if q["issues"]:
+            lines += ["", "Could be better:"] + [f"•  {i}" for i in q["issues"]]
+            lines += ["", "A better clip makes every line sound better. You can make the voice again from another "
+                          "recording, or use 🧬 Merge → Combine clean parts to pick the best bits of several."]
+        else:
+            lines.append("This is a great clip for a voice.")
+        messagebox.showinfo(f"Mynah: {name}", "\n".join(lines))
+
+    def check_quality(self):
+        v = self.current_voice()
+        if not v:
+            messagebox.showinfo("Mynah", "Pick a voice first.")
+            return
+        if self.engine.is_merged(v):
+            messagebox.showinfo("Mynah", f"“{v}” is a merged voice: check the voices it's made from instead.")
+            return
+        try:
+            self.show_quality(v, Engine.voice_quality(v))
+        except Exception as e:  # noqa: BLE001
+            messagebox.showinfo("Mynah", f"Couldn't check it: {e}")
 
     def current_voice(self):
         v = self.voice_var.get()

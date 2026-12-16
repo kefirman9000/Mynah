@@ -17,6 +17,7 @@ without permission, and Mynah never gives that permission.
     POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
                        (Turbo makes sound tags like [laugh] [sigh] [gasp] real; other engines skip them)
     POST /api/quit     stops a background server (only when started with --server)
+    POST /api/sfx/hotkeys {"on", "mods"}  hotkeys in any app (Windows); GET /api/sfx/hotkeys/wait?since=N
     GET  /board/       the Sound board page (board/ folder; the same Sound board as the AI Coding Manager)
     POST /api/sfx/save?name=&pack=&sub=   body: a WAV -> saved in outputs/Sound board/<pack>/<sub>/
     POST /api/sfx/open {"pack"}            opens that folder
@@ -57,6 +58,81 @@ def sfx_dir(pack="", sub=""):
     if str(sub or "").strip():
         d = d / _safe_name(sub, "Character")
     return d
+
+
+class Hotkeys:
+    """Hotkeys that work in any app (Windows), for the Sound board page: presses wait here
+    until the page picks them up (GET /api/sfx/hotkeys/wait?since=N)."""
+
+    KEYS = [f"pad{i}" for i in range(1, 11)] + ["mute", "hold", "auto", "random", "live"]
+    VKS = [ord(c) for c in "1234567890"] + [ord(c) for c in "MHSRL"]
+
+    def __init__(self):
+        self.seq, self.events, self.cond = 0, [], threading.Condition()
+        self.tid, self.thread, self.on, self.mods = None, None, False, "ctrl+alt"
+
+    def fire(self, name):
+        with self.cond:
+            self.seq += 1
+            self.events = (self.events + [{"seq": self.seq, "name": name}])[-50:]
+            self.cond.notify_all()
+
+    def set(self, on, mods):
+        self.mods = "ctrl+shift" if mods == "ctrl+shift" else "ctrl+alt"
+        self.stop()
+        err = None
+        if on:
+            err = self._start()
+        self.on = bool(on) and err is None
+        if err:
+            raise RuntimeError(err)
+        return {"on": self.on, "mods": self.mods, "seq": self.seq}
+
+    def _start(self):
+        import sys
+        if not sys.platform.startswith("win"):
+            return "Hotkeys that work in other apps are Windows only."
+        import ctypes
+        from ctypes import wintypes
+        ready, result = threading.Event(), {}
+        mods = (0x2 | (0x4 if self.mods == "ctrl+shift" else 0x1)) | 0x4000  # Ctrl + Shift/Alt, no repeat
+
+        def run():
+            user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+            self.tid = kernel32.GetCurrentThreadId()
+            ok = sum(1 for i, vk in enumerate(self.VKS) if user32.RegisterHotKey(None, i + 1, mods, vk))
+            if not ok:
+                result["err"] = "Another app is already using those hotkeys: try the other key combination."
+                ready.set()
+                return
+            ready.set()
+            msg = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                if msg.message == 0x0312 and 1 <= msg.wParam <= len(self.KEYS):  # WM_HOTKEY
+                    self.fire(self.KEYS[msg.wParam - 1])
+            for i in range(len(self.VKS)):
+                user32.UnregisterHotKey(None, i + 1)
+            self.tid = None
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        ready.wait(3)
+        return result.get("err")
+
+    def stop(self):
+        if self.tid and self.thread:
+            import ctypes
+            ctypes.windll.user32.PostThreadMessageW(self.tid, 0x0012, 0, 0)  # WM_QUIT
+            self.thread.join(2)
+        self.thread = self.tid = None
+
+    def wait(self, since, timeout=25):
+        with self.cond:
+            self.cond.wait_for(lambda: self.seq > since or since > self.seq, timeout)
+            return {"seq": self.seq, "events": [e for e in self.events if e["seq"] > since]}
+
+
+HOTKEYS = Hotkeys()
 
 
 def wav_bytes(audio, sr):
@@ -506,6 +582,14 @@ class VoiceServer:
                     return
                 if self.path.split("?")[0] == "/api/status":
                     return self._send(200, server.status())
+                if self.path.split("?")[0] == "/api/sfx/hotkeys/wait":
+                    since = 0
+                    if "since=" in self.path:
+                        try:
+                            since = int(self.path.split("since=", 1)[1].split("&")[0])
+                        except ValueError:
+                            since = 0
+                    return self._send(200, HOTKEYS.wait(since))
                 self._send(404, {"error": "not found"})
 
             def _body(self, limit):
@@ -565,6 +649,8 @@ class VoiceServer:
                             server.on_request(client, "speaking")
                         body, ctype = server.speak(req)
                         return self._send(200, body, ctype)
+                    if path == "/api/sfx/hotkeys":
+                        return self._send(200, HOTKEYS.set(bool(req.get("on")), str(req.get("mods") or "")))
                     if path == "/api/sfx/open":
                         d = sfx_dir(req.get("pack"))
                         d.mkdir(parents=True, exist_ok=True)

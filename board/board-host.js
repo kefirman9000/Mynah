@@ -89,6 +89,12 @@ async function act(action, extra = {}) {
     if (action === "sfx-open") return await (await fetch("/api/sfx/open", { method: "POST", body: JSON.stringify(extra) })).json();
     if (action === "open-url") { window.open(extra.url, "_blank"); return null; }
     if (action === "win-voices") return [];
+    if (action === "sfx-hotkeys") {
+      const r = await fetch("/api/sfx/hotkeys", { method: "POST", body: JSON.stringify(extra) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || "Couldn't set the hotkeys");
+      return j;
+    }
   } catch (e) { toast(e.message || String(e), true); }
   return null;
 }
