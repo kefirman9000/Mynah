@@ -216,6 +216,109 @@ class QwenWorker:
         self.proc = None
 
 
+# ---------------------------------------------------------------- Seed-VC helper process
+SEEDVC_DIR = APP_DIR / ".venv-seedvc"
+VC_MODELS = {"Chatterbox": "Built in. Quick, good for most voices.",
+             "Seed-VC": "Often closer to the new voice, and can do singing. One-time install (install-seedvc.bat)."}
+
+
+def seedvc_python():
+    sub = "Scripts/python.exe" if sys.platform.startswith("win") else "bin/python"
+    return SEEDVC_DIR / sub
+
+
+def seedvc_installed():
+    return seedvc_python().exists() and (APP_DIR / "seed-vc" / "seed_vc_wrapper.py").exists()
+
+
+class SeedVCWorker:
+    """Talks to seedvc_worker.py (running in .venv-seedvc) with one JSON line per request."""
+
+    def __init__(self, device):
+        self.device = device
+        self.proc = None
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self):
+        log = open(APP_DIR / "seedvc-log.txt", "w", encoding="utf-8")  # noqa: SIM115
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+        self.proc = subprocess.Popen(
+            [str(seedvc_python()), "-u", str(APP_DIR / "seedvc_worker.py"), self.device or "auto"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, encoding="utf-8",
+            bufsize=1, cwd=str(APP_DIR), creationflags=flags)
+        msg = self._read()
+        if not msg.get("ok"):
+            self.close()
+            raise RuntimeError(f"Seed-VC couldn't start: {msg.get('error', '?')}\n\nDetails: seedvc-log.txt")
+
+    def _read(self):
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise RuntimeError("Seed-VC stopped unexpectedly. Details are in seedvc-log.txt.")
+            line = line.strip()
+            if line.startswith("{"):
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    continue
+
+    def convert(self, src, ref, out, steps=30, cfg=0.7, singing=False):
+        import soundfile as sf
+
+        req = {"cmd": "vc", "src": str(src), "ref": str(ref), "out": str(out), "steps": int(steps),
+               "cfg": float(cfg), "singing": bool(singing), "auto_f0": True, "shift": 0}
+        self.proc.stdin.write(json.dumps(req) + "\n")
+        self.proc.stdin.flush()
+        msg = self._read()
+        if not msg.get("ok"):
+            raise RuntimeError(f"Seed-VC: {msg.get('error', 'unknown error')}")
+        audio, sr = sf.read(msg["out"], dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
+        return audio.astype(np.float32), int(sr)
+
+    def close(self):
+        if self.alive():
+            try:
+                self.proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                self.proc.stdin.flush()
+                self.proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                self.proc.kill()
+        self.proc = None
+
+
+# ---------------------------------------------------------------- keeping the background
+def separation_installed():
+    import importlib.util
+    return importlib.util.find_spec("demucs") is not None
+
+
+def install_separation(progress=None):
+    """pip-install Demucs (the voice / music separator) into Mynah's own install, without touching torch."""
+    import importlib
+    import torch
+    say = progress or (lambda m: None)
+    say("Installing the voice / music separator (Demucs)… one time, a minute or two.")
+    cons = TEMP_DIR / "keep-torch.txt"
+    vers = [f"torch=={torch.__version__}"]
+    try:
+        import torchaudio
+        vers.append(f"torchaudio=={torchaudio.__version__}")
+    except Exception:  # noqa: BLE001
+        pass
+    cons.write_text("\n".join(vers) + "\n", encoding="utf-8")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+    r = subprocess.run([sys.executable, "-m", "pip", "install", "demucs", "-c", str(cons)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=flags)
+    if r.returncode != 0:
+        raise RuntimeError("Couldn't install the separator:\n" + (r.stderr or r.stdout)[-600:])
+    importlib.invalidate_caches()
+
+
 def write_audio(path, data, sr):
     """Write WAV or MP3 (by file extension)."""
     import soundfile as sf
@@ -251,7 +354,7 @@ def ffmpeg_exe():
         return shutil.which("ffmpeg")
 
 
-def extract_audio(src, dest, sr=REF_SR, max_minutes=None):
+def extract_audio(src, dest, sr=REF_SR, max_minutes=None, channels=1):
     """Take the sound out of a video (or an audio file soundfile can't read) as mono WAV."""
     exe = ffmpeg_exe()
     if not exe:
@@ -260,7 +363,7 @@ def extract_audio(src, dest, sr=REF_SR, max_minutes=None):
     cmd = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
     if max_minutes:
         cmd += ["-t", str(int(max_minutes * 60))]
-    cmd += ["-vn", "-sn", "-dn", "-ac", "1", "-ar", str(int(sr)), "-c:a", "pcm_s16le", "-f", "wav", str(dest)]
+    cmd += ["-vn", "-sn", "-dn", "-ac", str(int(channels)), "-ar", str(int(sr)), "-c:a", "pcm_s16le", "-f", "wav", str(dest)]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
                        creationflags=flags)
@@ -388,6 +491,10 @@ class Engine:
             if self.qwen:
                 self.qwen.close()
                 self.qwen = None
+            if self.__dict__.get("_seed"):
+                self._seed.close()
+                self._seed = None
+            self.__dict__.pop("_demucs", None)
             self._conds = {}
             self.engine_name = None
             try:
@@ -1047,7 +1154,8 @@ class Engine:
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
                    "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 60.0, "crisp": 15.0, "likeness": 70.0,
-                   "passes": 1,
+                   "passes": 1, "model": "Chatterbox", "steps": 30, "singing": False,
+                   "keep_bg": False, "bg_level": 0.0,
                    "people": None, "people_n": None}
     # people: None = change every voice to the chosen voice; or {"0": "Voice", "1": "" (keep as is), …}
     # for the people found by who_talks (people_n: how many people, None = work it out).
@@ -1062,6 +1170,64 @@ class Engine:
         if getattr(y, "ndim", 1) > 1:
             y = y.mean(axis=1)
         return audiofx.voice_quality(y, sr)
+
+    def separate(self, src, say=None):
+        """(voice, background) of a clip, both mono at REF_SR, lined up with load_voice_source. Remembered."""
+        import librosa
+        import torch
+        say = say or (lambda m: None)
+        src = Path(src)
+        key = (str(src), src.stat().st_mtime if src.exists() else 0)
+        memo = self.__dict__.setdefault("_sep_memo", {})
+        if key in memo:
+            return memo[key]
+        if not separation_installed():
+            install_separation(say)
+        from demucs.apply import apply_model
+        from demucs.pretrained import get_model
+        say("Separating the voice from the music and sounds (the first time, a model of about 80 MB downloads)…")
+        model = self.__dict__.get("_demucs")
+        if model is None:
+            model = get_model("htdemucs")
+            model.eval()
+            self._demucs = model
+        msr = int(model.samplerate)
+        if src.suffix.lower() in VIDEO_TYPES:
+            wavp = extract_audio(src, TEMP_DIR / "sep_src.wav", sr=msr, channels=2)
+            x, _ = librosa.load(str(wavp), sr=msr, mono=False)
+            Path(wavp).unlink(missing_ok=True)
+        else:
+            x, _ = librosa.load(str(src), sr=msr, mono=False)
+        x = np.atleast_2d(x).astype(np.float32)
+        if x.shape[0] == 1:
+            x = np.vstack([x, x])
+        wav = torch.from_numpy(x[:2])
+        ref = wav.mean(0)
+        mu, sd = ref.mean(), ref.std() + 1e-8
+        dev = self.device if self.device in ("cuda", "cpu") else ("cuda" if torch.cuda.is_available() else "cpu")
+        with self.lock, torch.no_grad():
+            out = apply_model(model, ((wav - mu) / sd)[None], device=dev, split=True, overlap=0.25, progress=False)[0]
+        out = out * sd + mu
+        voc = out[model.sources.index("vocals")].mean(0).cpu().numpy()
+        bg = out.sum(0).mean(0).cpu().numpy() - voc
+        voc = librosa.resample(voc, orig_sr=msr, target_sr=REF_SR).astype(np.float32)
+        bg = librosa.resample(bg, orig_sr=msr, target_sr=REF_SR).astype(np.float32)
+        if len(memo) > 2:
+            memo.clear()
+        memo[key] = (voc, bg)
+        return voc, bg
+
+    def _seedvc(self, say):
+        w = self.__dict__.get("_seed")
+        if w is None or not w.alive():
+            if not seedvc_installed():
+                raise RuntimeError("Seed-VC isn't installed yet: double-click install-seedvc.bat (one time, about 3 GB), "
+                                   "or pick the Chatterbox model.")
+            say("Starting Seed-VC (the first time it downloads its models, about 1.5 GB)…")
+            w = SeedVCWorker(self.device if self.device in ("cuda", "cpu") else None)
+            w.start()
+            self._seed = w
+        return w
 
     def voice_audio(self, voice, sr=REF_SR):
         """A saved voice's reference clip (mono, at sr), remembered. Merged voices: their main voice."""
@@ -1107,7 +1273,7 @@ class Engine:
         return memo[key]
 
     def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False, people=None, people_n=None,
-                passes=1):
+                passes=1, model="Chatterbox", steps=30, singing=False, keep_bg=False):
         """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
 
         Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
@@ -1119,10 +1285,14 @@ class Engine:
 
         say = say or (lambda m: None)
         stop = stop or (lambda: False)
+        if model != "Seed-VC":
+            steps, singing = 0, False
+        steps, singing = int(steps), bool(singing) and model == "Seed-VC"
         src = Path(src)
         mtime = src.stat().st_mtime if src.exists() else 0
         key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
-               bool(clean), start, end, json.dumps(people, sort_keys=True), people_n, int(passes))
+               bool(clean), start, end, json.dumps(people, sort_keys=True), people_n, int(passes),
+               model, int(steps), bool(singing), bool(keep_bg))
         cache = getattr(self, "_vc_cache", None)
         if cache and cache["key"] == key:
             return cache
@@ -1133,6 +1303,13 @@ class Engine:
         y = y.astype(np.float32)
         if len(y) < REF_SR * 0.3:
             raise ValueError(f"{src.name} has no speech to convert.")
+        full, bg = y, None
+        if keep_bg:
+            voc, bg = self.separate(src, say)
+            n = len(y)
+            voc = np.pad(voc[:n], (0, max(0, n - len(voc))))
+            bg = np.pad(bg[:n], (0, max(0, n - len(bg))))
+            y = voc.astype(np.float32)   # the voice alone is changed; the music goes back on top
         a = 0 if start is None else max(0, min(len(y), int(start * REF_SR)))
         b = len(y) if end is None else max(a, min(len(y), int(end * REF_SR)))
         if b - a < REF_SR * 0.3:
@@ -1167,13 +1344,19 @@ class Engine:
         if not chunks:
             raise ValueError(f"No speech found in {src.name}" + (" in that part." if (a, b) != (0, len(y)) else "."))
 
-        with self.lock:
-            vc = self._voice_changer(say)
-            self._vc_target(vc, voice)
-        out_sr = int(getattr(vc, "sr", 24000))
+        seed = model == "Seed-VC"
+        if seed:
+            sw = self._seedvc(say)
+            vc, out_sr = None, REF_SR
+        else:
+            with self.lock:
+                vc = self._voice_changer(say)
+                self._vc_target(vc, voice)
+            out_sr = int(getattr(vc, "sr", 24000))
         if out_sr != REF_SR:  # keep everything at one rate
             raise RuntimeError(f"Unexpected voice changer rate {out_sr}")
         raw = np.zeros(len(y), dtype=np.float32)
+        seed_refs = {}
         piece_in = TEMP_DIR / "convert_piece.wav"
         for k, (s, e, to) in enumerate(chunks):
             if stop():
@@ -1185,11 +1368,21 @@ class Engine:
             for pas in range(max(1, int(passes))):
                 if pas:   # an extra pass: the new voice through the voice changer again, closer to the target
                     sf.write(piece_in, res, REF_SR)
-                with self.lock:
-                    self._vc_target(vc, to)  # the voice server may have used the model in between
-                    res = vc.generate(str(piece_in))
-                res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
-                                 dtype=np.float32).reshape(-1)
+                if seed:
+                    import librosa
+                    ref_wav = seed_refs.get(to)
+                    if ref_wav is None:
+                        ref_wav = TEMP_DIR / f"seed_ref_{len(seed_refs)}.wav"
+                        sf.write(ref_wav, self.voice_audio(to)[: REF_SR * 25], REF_SR)
+                        seed_refs[to] = ref_wav
+                    got, gsr = sw.convert(piece_in, ref_wav, TEMP_DIR / "seed_out.wav", steps, 0.7, singing)
+                    res = librosa.resample(got, orig_sr=gsr, target_sr=REF_SR) if gsr != REF_SR else got
+                else:
+                    with self.lock:
+                        self._vc_target(vc, to)  # the voice server may have used the model in between
+                        res = vc.generate(str(piece_in))
+                    res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
+                                     dtype=np.float32).reshape(-1)
             n = e - s
             res = res[:n] if len(res) >= n else np.pad(res, (0, n - len(res)))
             fade = min(int(0.01 * REF_SR), n // 4)
@@ -1198,8 +1391,16 @@ class Engine:
                 res[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
             raw[s:e] += res
         self._vc_cache = {"key": key, "orig": y, "voice_in": voice_in, "raw": raw, "a": a, "b": b,
-                          "src": str(src), "voice": voice, "mask": mask, "spans": spans}
+                          "src": str(src), "voice": voice, "mask": mask, "spans": spans,
+                          "bg": bg, "full": full}
         return self._vc_cache
+
+    @staticmethod
+    def _vc_key_tail(o):
+        """The options that need a new conversion (the rest are quick knobs)."""
+        seed = o["model"] == "Seed-VC"
+        return (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"]), o["model"],
+                int(o["steps"]) if seed else 0, bool(o["singing"]) and seed, bool(o["keep_bg"]))
 
     def _vc_pitch_plan(self, c, o, voice=None, parts=None):
         """How to move the new voice to the target's natural pitch / intonation (measured once per conversion).
@@ -1232,6 +1433,28 @@ class Engine:
         return plan if (semis or factor != 1.0) else None
 
     def _vc_render(self, c, opts, window=None):
+        """The new voice (see _vc_render_voice), with the clip's music and sounds back on top when kept."""
+        import audiofx
+        out = self._vc_render_voice(c, opts, window)
+        bg = c.get("bg")
+        if bg is None:
+            return out
+        o = {**self.VC_DEFAULTS, **(opts or {})}
+        if window:
+            a, b = max(c["a"], window[0]), min(c["b"], window[1])
+            seg_bg, seg_voc = bg[a:b], c["orig"][a:b]
+        else:
+            seg_bg, seg_voc = bg, c["orig"]
+        n = min(len(out), len(seg_bg))
+        # the background keeps its place next to the voice: scaled like the voice was
+        lv, lo = audiofx.measure_lufs(out[:n], REF_SR), audiofx.measure_lufs(seg_voc[:n], REF_SR)
+        g = float(10 ** ((lv - lo) / 20)) if lv is not None and lo is not None else 1.0
+        g *= float(10 ** (float(o.get("bg_level", 0)) / 20))
+        mixed = out.copy()
+        mixed[:n] = out[:n] + seg_bg[:n] * g
+        return audiofx.smooth_limit(mixed.astype(np.float32), REF_SR, -1.0)
+
+    def _vc_render_voice(self, c, opts, window=None):
         """The quick part: pitch, tone, strength, effect, enhance and volume on top of the new voice.
 
         window: (a, b) samples to render only a bit (previews). Returns mono audio at REF_SR.
@@ -1359,7 +1582,8 @@ class Engine:
         if not self.reference_path(voice).exists():
             raise ValueError(f"Voice “{voice}” is missing.")
         c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, people=o["people"], people_n=o["people_n"],
-                         passes=o["passes"])
+                         passes=o["passes"], model=o["model"], steps=o["steps"], singing=o["singing"],
+                         keep_bg=o["keep_bg"])
         say("Adding the finishing touches…")
         out = self._vc_render(c, o)
         return self._vc_save(c, out, out_kind, fmt, say)
@@ -1375,7 +1599,7 @@ class Engine:
         win = (max(c["a"], first - int(0.2 * REF_SR)), min(c["b"], first + int(seconds * REF_SR)))
         new = self._vc_render(c, o, window=win)
         import audiofx
-        old = c["orig"][win[0]:win[1]].astype(np.float32)
+        old = (c.get("full") if c.get("full") is not None else c["orig"])[win[0]:win[1]].astype(np.float32)
         lo, ln = audiofx.measure_lufs(old, REF_SR), audiofx.measure_lufs(new, REF_SR)
         if lo is not None and ln is not None:
             old = old * float(10 ** ((ln - lo) / 20))  # the same loudness, so only the voice differs
@@ -1418,8 +1642,9 @@ class Engine:
             raise ValueError("Convert a clip first.")
         o = {**self.VC_DEFAULTS, **(opts or {})}
         if (bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8]
-                or (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"])) != c["key"][8:11]):
-            raise ValueError("Clean-up, who gets changed, the extra pass and the part to change need a new CONVERT.")
+                or self._vc_key_tail(o) != tuple(c["key"][8:15])):
+            raise ValueError("Clean-up, who gets changed, the model, the extra pass, keeping the background and the "
+                             "part to change need a new CONVERT.")
         out = self._vc_render(c, o)
         if replace and Path(replace).exists():
             Path(replace).unlink(missing_ok=True)
@@ -1437,7 +1662,7 @@ class Engine:
                 return False
             if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
                 return False
-            return (c["key"][5] == bool(o["clean"]) and c["key"][8:11] == (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"]))
+            return (c["key"][5] == bool(o["clean"]) and tuple(c["key"][8:15]) == self._vc_key_tail(o)
                     and (partial or c["key"][6:8] == (o["start"], o["end"])))
         c = getattr(self, "_vc_cache", None)
         if not fits(c, False):
@@ -1450,7 +1675,8 @@ class Engine:
                     end = min(o["end"], end)
                 full = getattr(self, "_vc_cache", None)
                 c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, people=o["people"], people_n=o["people_n"],
-                                 passes=o["passes"])
+                                 passes=o["passes"], model=o["model"], steps=o["steps"], singing=o["singing"],
+                                 keep_bg=o["keep_bg"])
                 self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
                 self._vc_preview_cache = c
         nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)

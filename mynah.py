@@ -23,6 +23,7 @@ import audiofx
 import updater
 import voiceserver
 from engine import (AUDIO_TYPES, VIDEO_TYPES, VOICE_SOURCE_TYPES, DEFAULT_ENGINE, ENGINES, OUTPUT_DIR, SOUND_TAGS, STYLES, TEMP_DIR, Engine,
+                    VC_MODELS, seedvc_installed,
                     convert_audio, load_pronunciations, qwen_installed, save_pronunciations)
 from mynah_classic import READ_ALOUD, REC_MAX, REC_SR, open_folder, play_wav, stop_audio
 
@@ -1004,6 +1005,31 @@ class ConvertScreen(ctk.CTkFrame):
                      "Play with these, then ▶ Try it to hear a few seconds. After CONVERT, 🔄 Apply updates "
                      "the saved file in a second, without converting again.", wrap=480, expand=True)
         self.knobs = {}
+        # which voice changer model
+        mrow = ctk.CTkFrame(k, fg_color="transparent")
+        mrow.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(mrow, text="🧠  Model", width=140, anchor="w", font=f["body"], text_color=TEXT).pack(side="left")
+        self.model_var = tk.StringVar(value=app.settings.get("vc_model", "Chatterbox"))
+        ctk.CTkSegmentedButton(mrow, values=list(VC_MODELS), variable=self.model_var, command=self._model_changed,
+                               font=f["small"]).pack(side="left", padx=8)
+        self.model_desc = ctk.CTkLabel(k, text="", font=f["small"], text_color=MUTED, justify="left", anchor="w",
+                                       wraplength=460)
+        self.model_desc.pack(fill="x", padx=(148, 0))
+        self.seed_box = ctk.CTkFrame(k, fg_color="transparent")
+        self.seed_box.pack(fill="x")
+        self.singing_var = tk.BooleanVar(value=app.settings.get("vc_singing", False))
+        ctk.CTkCheckBox(self.seed_box, text="🎤  Singing (keeps the melody; needs a new CONVERT)", variable=self.singing_var,
+                        font=f["body"], text_color=TEXT,
+                        command=lambda: save_settings(vc_singing=bool(self.singing_var.get()))).pack(anchor="w", pady=2)
+        self._knob(self.seed_box, "steps", "⚙  Quality steps", 10, 60, 10, 30, lambda v: f"{v:.0f}")
+        # keep the music and sounds
+        self.bg_var = tk.BooleanVar(value=app.settings.get("vc_keep_bg", False))
+        ctk.CTkCheckBox(k, text="🎵  Keep the background (music, sound effects): only the voice is changed "
+                                "(needs a new CONVERT)", variable=self.bg_var, font=f["body"], text_color=TEXT,
+                        command=lambda: save_settings(vc_keep_bg=bool(self.bg_var.get()))).pack(anchor="w", pady=(6, 2))
+        self._knob(k, "bg_level", "🎵  Background level", -12, 6, 18, 0,
+                   lambda v: f"{v:+.0f} dB" if round(v) else "as it was")
+        self._model_changed(self.model_var.get())
         self._knob(k, "pitch", "🎚  Pitch", -12, 12, 24, 0, lambda v: f"{v:+.0f}" if round(v) else "0")
         self._knob(k, "body", "🫁  Body", -6, 6, 24, 0,
                    lambda v: "bigger" if v > 0.2 else ("smaller" if v < -0.2 else "as is"))
@@ -1135,7 +1161,9 @@ class ConvertScreen(ctk.CTkFrame):
 
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
-        o.update(passes=2 if self.pass_var.get() else 1, people=self.people_opts(self.voice_var.get()), people_n=self._people_n() if self.people else None,
+        o["steps"] = int(round(o.get("steps", 30)))
+        o.update(model=self.model_var.get(), singing=bool(self.singing_var.get()), keep_bg=bool(self.bg_var.get()),
+                 passes=2 if self.pass_var.get() else 1, people=self.people_opts(self.voice_var.get()), people_n=self._people_n() if self.people else None,
                  match=self.match_var.get(), style=self.style_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
                  even=self.loud_var.get())
         return o
@@ -1224,6 +1252,12 @@ class ConvertScreen(ctk.CTkFrame):
             return
         src, kind = self.src, ("video" if self.out_var.get() == "Video (MP4)" else "audio")
         fmt, opts = self.fmt_var.get(), self.opts()
+        if opts["model"] == "Seed-VC" and not seedvc_installed():
+            if messagebox.askyesno("Seed-VC", "Seed-VC isn't installed yet. Install it now?\n\n"
+                                              "A window opens and downloads about 3 GB (5–15 minutes). When it says Done, "
+                                              "press CONVERT again.\n\nNo: use the Chatterbox model instead."):
+                self.app.launch_installer("install-seedvc.bat")
+            return
         self.stop_flag = False
         self._running = True
         eng = self.app.engine
@@ -1259,6 +1293,18 @@ class ConvertScreen(ctk.CTkFrame):
             self.progress.configure(mode="indeterminate")
             self.progress.start()
             self.set_status("Starting… (the first time, the voice changer downloads about 1 GB)")
+
+    def _model_changed(self, m):
+        save_settings(vc_model=m)
+        seed = m == "Seed-VC"
+        desc = VC_MODELS.get(m, "")
+        if seed and not seedvc_installed():
+            desc = "Not installed yet: it installs when you CONVERT with it (or double-click install-seedvc.bat)."
+        self.model_desc.configure(text=desc)
+        if seed:
+            self.seed_box.pack(fill="x", after=self.model_desc)
+        else:
+            self.seed_box.pack_forget()
 
     NEW, KEEP = "→ the new voice", "Keep as is"
 

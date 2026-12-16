@@ -131,3 +131,7 @@ You can also click **Check for updates** (top right), or double-click `update.ba
 ## Sound board
 
 The 🎛 Sound board and 🎙 Live mic buttons open the Sound board in its own window: game voice sounds (grunts, laughs, yells…) with your voices or a built-in synth, effects, enhance, sound packs, and a live mic you can use in other apps. The page lives in `board/`; `sfx.js` and `sfx-live.js` are shared with the AI Coding Manager (copy them from its `ui/` folder when they change).
+
+## Seed-VC (optional second voice changer model)
+
+Double-click `install-seedvc.bat` once (about 3 GB). It installs into `.venv-seedvc` with the Seed-VC code in `seed-vc/` (pinned version), and Mynah talks to it through `seedvc_worker.py`. Then pick **Seed-VC** as the model in the voice changer. Its log is `seedvc-log.txt`.

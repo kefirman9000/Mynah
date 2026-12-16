@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.14.0
+- 🎭 Voice changer: **🎵 Keep the background**. Mynah separates the voice from the music and sound effects (with Demucs), changes only the voice, then puts the music and sounds back at the same balance as before. **🎵 Background level** turns them up or down. The first time, Mynah installs the separator by itself (a minute or two) and downloads its model (about 80 MB). Needs a new CONVERT.
+- 🎭 Voice changer: a second model, **🧠 Seed-VC**. It often sounds closer to the new voice, and with **🎤 Singing** on it keeps a song's melody. **⚙ Quality steps** trades speed for quality (30 is a good start). It's a one-time install (double-click **install-seedvc.bat**, or press CONVERT with Seed-VC picked and say yes), about 3 GB, in its own folder so it can't affect the rest of Mynah. The first conversion downloads its models (about 1.5 GB). All the knobs (likeness, clarity, body, pitch matching…) work with both models, and so do picking people and keeping the background.
+
 ## 1.13.0
 - 🎭 Voice changer: more like the new voice, and clearer:
   - **🎯 Voice likeness** (default 70%): Mynah measures the new voice's own tone colour (from its recording) and reshapes the result to match it. This is often why a conversion still sounded like the original speaker. With several people re-voiced, each gets their own voice's colour.
