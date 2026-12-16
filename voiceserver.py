@@ -17,6 +17,9 @@ without permission, and Mynah never gives that permission.
     POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
                        (Turbo makes sound tags like [laugh] [sigh] [gasp] real; other engines skip them)
     POST /api/quit     stops a background server (only when started with --server)
+    GET  /board/       the Sound board page (board/ folder; the same Sound board as the AI Coding Manager)
+    POST /api/sfx/save?name=&pack=&sub=   body: a WAV -> saved in outputs/Sound board/<pack>/<sub>/
+    POST /api/sfx/open {"pack"}            opens that folder
 
 Used by the Local AI Coding Manager (reads chats aloud, voice chat), Stick
 Explainer, 3D Explainer and Shelf Reader.
@@ -35,8 +38,25 @@ PORT = 47830
 MAX_TEXT = 4000
 MAX_AUDIO = 60 << 20  # 60 MB of uploaded audio
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
-FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural", "convert"]
+BOARD_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+FEATURES = ["board", "speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural", "convert"]
 MAX_CONVERT_SECS = 30
+
+
+def _safe_name(s, default):
+    import re
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(s or "")).strip().strip(".")[:80]
+    return s or default
+
+
+def sfx_dir(pack="", sub=""):
+    from engine import OUTPUT_DIR
+    d = OUTPUT_DIR / "Sound board"
+    if str(pack or "").strip():
+        d = d / _safe_name(pack, "Sound pack")
+    if str(sub or "").strip():
+        d = d / _safe_name(sub, "Character")
+    return d
 
 
 def wav_bytes(audio, sr):
@@ -470,6 +490,18 @@ class VoiceServer:
                 self._send(403, {"error": "forbidden"})
 
             def do_GET(self):
+                path = self.path.split("?")[0].split("#")[0]
+                if path in ("/board", "/board/") or path.startswith("/board/"):
+                    # the Sound board page: static files, this PC only (no client header from a browser tab)
+                    if self.headers.get("Host", "") not in ALLOWED_HOSTS:
+                        return self._send(403, {"error": "forbidden"})
+                    from engine import APP_DIR
+                    name = path[len("/board/"):] or "index.html"
+                    f = (APP_DIR / "board" / name).resolve()
+                    root = (APP_DIR / "board").resolve()
+                    if root not in f.parents or not f.is_file() or f.suffix not in BOARD_TYPES:
+                        return self._send(404, {"error": "not found"})
+                    return self._send(200, f.read_bytes(), BOARD_TYPES[f.suffix])
                 if not self._allowed():
                     return
                 if self.path.split("?")[0] == "/api/status":
@@ -488,6 +520,17 @@ class VoiceServer:
                 path = self.path.split("?")[0]
                 client = str(self.headers.get("X-Mynah-Client"))[:40]
                 try:
+                    if path == "/api/sfx/save":
+                        from urllib.parse import parse_qs, urlparse
+                        q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+                        data = self._body(MAX_AUDIO)
+                        read_wav(data)  # must be a WAV
+                        d = sfx_dir(q.get("pack"), q.get("sub"))
+                        d.mkdir(parents=True, exist_ok=True)
+                        from engine import unique_path
+                        dest = unique_path(d / (_safe_name(q.get("name"), "sound").removesuffix(".wav") + ".wav"))
+                        dest.write_bytes(data)
+                        return self._send(200, {"path": str(dest), "name": dest.name, "dir": str(d)})
                     if path == "/api/convert":
                         data = self._body(MAX_AUDIO)
                         if server.on_request:
@@ -522,6 +565,17 @@ class VoiceServer:
                             server.on_request(client, "speaking")
                         body, ctype = server.speak(req)
                         return self._send(200, body, ctype)
+                    if path == "/api/sfx/open":
+                        d = sfx_dir(req.get("pack"))
+                        d.mkdir(parents=True, exist_ok=True)
+                        import os
+                        import subprocess
+                        import sys
+                        if sys.platform.startswith("win"):
+                            os.startfile(d)  # noqa: S606
+                        else:
+                            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(d)])
+                        return self._send(200, {"dir": str(d)})
                     if path == "/api/warm":
                         server.warm(req)
                         return self._send(200, {"ok": True})

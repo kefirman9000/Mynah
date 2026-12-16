@@ -1513,7 +1513,29 @@ class MainWindow(*_BASE):
                                        command=lambda: self.check_updates(manual=True))
         self.check_btn.pack(side="right", padx=10)
 
-        self.header_anchor = top
+        # The big things Mynah does, always one click away.
+        nav = ctk.CTkFrame(self, fg_color=CARD, corner_radius=16, border_width=1, border_color=CARD_BORDER)
+        nav.pack(fill="x", padx=22, pady=(12, 0))
+        inner = ctk.CTkFrame(nav, fg_color="transparent")
+        inner.pack(fill="x", padx=8, pady=8)
+        self.nav_btns = {}
+        items = [("speak", "🔊  Speak", "Make a voice say anything", self.close_screen),
+                 ("merge", "🧬  Merge voices", "Blend voices, or build one from clean parts", self.open_merge),
+                 ("convert", "🎭  Voice changer", "Re-voice a video or audio clip", self.open_convert),
+                 ("board", "🎛  Sound board  ↗", "Grunts, laughs, yells… with effects", self.open_board),
+                 ("live", "🎙  Live mic  ↗", "Talk through effects, accents, a mic for other apps", lambda: self.open_board(live=True))]
+        for i, (key, text, tip, cmd) in enumerate(items):
+            inner.grid_columnconfigure(i, weight=1, uniform="nav")
+            cell = ctk.CTkFrame(inner, fg_color="transparent")
+            cell.grid(row=0, column=i, sticky="ew", padx=4)
+            b = ctk.CTkButton(cell, text=text, command=cmd, height=46, corner_radius=12, font=self.fonts["h2"],
+                              fg_color=SOFT, hover_color=SOFT_HOVER, text_color=TEXT)
+            b.pack(fill="x")
+            ctk.CTkLabel(cell, text=tip, font=self.fonts["small"], text_color=MUTED).pack(pady=(3, 0))
+            self.nav_btns[key] = b
+        self.after(10, lambda: self._nav_set("speak"))
+
+        self.header_anchor = nav
         self.update_bar = ctk.CTkFrame(self, fg_color=WARN_BG, corner_radius=12)
         self.update_label = ctk.CTkLabel(self.update_bar, text="", font=self.fonts["body"], text_color=WARN_TEXT)
         self.update_label.pack(side="left", padx=16, pady=10)
@@ -1533,9 +1555,7 @@ class MainWindow(*_BASE):
                                             text_color=TEXT, dynamic_resizing=False)
         self.voice_menu.pack(side="left")
         self.soft_button(row, "▶  Hear it", self.hear_voice, width=100).pack(side="left", padx=8)
-        self.soft_button(row, "🧬  Merge", self.open_merge, width=100).pack(side="left")
-        self.soft_button(row, "🎭  Voice changer", self.open_convert, width=140).pack(side="left", padx=(8, 0))
-        self.soft_button(row, "📝", self.edit_transcript, width=40).pack(side="left", padx=8)
+        self.soft_button(row, "📝", self.edit_transcript, width=40).pack(side="left")
         self.soft_button(row, "🗑", self.delete_voice, width=40).pack(side="left")
 
         self.drop_zone = ctk.CTkFrame(b, fg_color=DROP_BG, border_color=DROP_BORDER, border_width=2,
@@ -1994,8 +2014,54 @@ class MainWindow(*_BASE):
             except Exception as e:  # noqa: BLE001
                 print(f"[dnd] couldn't register {w}: {e}")
 
+    def _nav_set(self, key):
+        for k, b in getattr(self, "nav_btns", {}).items():
+            on = k == key
+            b.configure(fg_color=ACCENT if on else SOFT, hover_color=ACCENT_HOVER if on else SOFT_HOVER,
+                        text_color="white" if on else TEXT)
+
+    def open_board(self, live=False):
+        """The Sound board: a window of its own (a web page served by the voice server)."""
+        import subprocess
+
+        if not getattr(self, "server_on", False) and not self.voice_server_answers():
+            messagebox.showinfo("Mynah", "The Sound board needs Mynah's voice server, which is still starting. "
+                                         "Try again in a few seconds.")
+            return
+        url = f"http://127.0.0.1:{voiceserver.PORT}/board/" + ("#live" if live else "")
+        exe = None
+        if sys.platform.startswith("win"):
+            import os
+            for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""), os.environ.get("LOCALAPPDATA", "")):
+                for rel in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
+                    p = Path(base) / rel
+                    if base and p.exists():
+                        exe = p
+                        break
+                if exe:
+                    break
+        if exe:
+            profile = TEMP_DIR / "board-window"
+            subprocess.Popen([str(exe), f"--app={url}", f"--user-data-dir={profile}", "--no-first-run",
+                              "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required",
+                              "--window-size=1440,920"])
+        else:
+            import webbrowser
+            webbrowser.open(url)
+        self.set_status("🎛 The Sound board opened in its own window (keep Mynah open while you use it).", MUTED)
+
+    def voice_server_answers(self):
+        import urllib.request
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{voiceserver.PORT}/api/status", headers={"X-Mynah-Client": "Mynah"})
+            with urllib.request.urlopen(req, timeout=1.5) as r:  # noqa: S310
+                return r.status == 200
+        except Exception:  # noqa: BLE001
+            return False
+
     def _show_screen(self, screen):
         """Swap the main view for another screen (Back / Esc returns)."""
+        self._nav_set("merge" if screen is self.merge_screen else "convert")
         for other in (self.merge_screen, self.convert_screen):
             if other is not None and other is not screen:
                 other.pack_forget()
@@ -2009,6 +2075,7 @@ class MainWindow(*_BASE):
                 screen.pack_forget()
         self.unbind("<Escape>")
         self.body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+        self._nav_set("speak")
 
     close_merge = close_screen
 

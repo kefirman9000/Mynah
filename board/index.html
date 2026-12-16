@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mynah · Sound board</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="board.css">
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { display: flex; flex-direction: column; }
+  #page-chat { flex: 1; display: flex; min-height: 0; }
+  .chat-main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+  .mynah-bar { display: flex; align-items: center; gap: 10px; padding: 8px 18px; background: var(--panel); border-bottom: 1px solid var(--line); font-weight: 650; }
+  .mynah-bar .state { font-weight: 450; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="mynah-bar">🐦 Mynah · Sound board <span class="state" id="mynahState">Connecting to Mynah…</span></div>
+<div id="page-chat"><div class="chat-main"></div></div>
+<div class="toasts" id="toasts"></div>
+<div class="modal-back" id="modal" hidden><div class="modal" id="modalBox"></div></div>
+<script src="board-host.js"></script>
+<script src="sfx.js"></script>
+<script>window.addEventListener("load", boardStart);</script>
+</body>
+</html>

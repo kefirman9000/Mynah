@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.10.0
+- New top bar: **🔊 Speak**, **🧬 Merge voices**, **🎭 Voice changer**, **🎛 Sound board** and **🎙 Live mic** are big buttons along the top, always one click away. The one you're on is highlighted. (Merge and Voice changer moved there from the voice row.)
+- 🎛 **Sound board** (opens in its own window): grunts, laughs, yells, screams, moans and 36 sounds in all, with your Mynah voices or a built-in synth voice. It's the same Sound board as the AI Coding Manager's:
+  - Two voice decks with ▶ auto-play and random effects, Layer A + B, characters, emotions and age.
+  - A real voice changer (pitch, body size, speed, whisper, growl, rasp, bend, shake) and effects (35 presets: orc, ghost, robot, walkie-talkie, cave…).
+  - Enhance (clean up, de-ess, EQ, warmth, punch, even loudness, match a reference), Re-voice with your voices, your own recordings and recorded sessions.
+  - Save takes as WAV, or whole sound packs, in **outputs\Sound board**.
+- 🎙 **Live mic**: talk through the effects live. Use it as a microphone in other apps (with the free VB-CABLE), with hold music, pads into the mic, and accents (re-speak yourself in another voice).
+- The voice server serves the Sound board page (`/board/`) and saves its sounds (`/api/sfx/save`, `/api/sfx/open`).
+
 ## 1.9.1
 - The voice changer is now available to other apps through the voice server (`/api/convert`). The AI Coding Manager's Sound board uses it to turn recorded or synthesized grunts, laughs, yells and lines into your cloned voices. Short sounds only (up to 30 seconds).
 

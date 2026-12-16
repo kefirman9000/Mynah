@@ -127,3 +127,7 @@ You can also click **Check for updates** (top right), or double-click `update.ba
 - Engine: [Chatterbox TTS](https://github.com/resemble-ai/chatterbox) by Resemble AI, MIT license — fine for monetized videos. It adds an inaudible watermark to what it makes.
 - Your voices are kept in `voices/`, your results in `outputs/`.
 - Only clone voices you own or have permission to use.
+
+## Sound board
+
+The 🎛 Sound board and 🎙 Live mic buttons open the Sound board in its own window: game voice sounds (grunts, laughs, yells…) with your voices or a built-in synth, effects, enhance, sound packs, and a live mic you can use in other apps. The page lives in `board/`; `sfx.js` and `sfx-live.js` are shared with the AI Coding Manager (copy them from its `ui/` folder when they change).
