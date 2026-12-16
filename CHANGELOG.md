@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.9.1
+- The voice changer is now available to other apps through the voice server (`/api/convert`). The AI Coding Manager's Sound board uses it to turn recorded or synthesized grunts, laughs, yells and lines into your cloned voices. Short sounds only (up to 30 seconds).
+
 ## 1.9.0
 - 👥 Pick the person in a conversation. Mynah now works out who is talking when (using Chatterbox's speaker model), so a podcast, interview or video with several people no longer gets boiled down to whoever has the best mic.
   - **Combine clean parts**: under each source with more than one person there's a **Use** menu (Person 1, Person 2, … or Everyone, with how long each one talks) and a ▶ to hear a sample. Changing it re-picks the parts instantly. Each part in the list says which person it's from.

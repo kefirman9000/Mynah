@@ -10,6 +10,8 @@ without permission, and Mynah never gives that permission.
     POST /api/warm     {"voice", "style"?}   get a voice ready so the first words come quickly
     POST /api/listen   body: a WAV recording -> {"text"}   (speech to text, on this PC)
     POST /api/mp3      body: a WAV file -> audio/mpeg
+    POST /api/convert?voice=NAME   body: a short WAV (up to 30 s) -> WAV of it re-voiced as NAME
+                       (the voice changer: speech, grunts, laughs… keep their timing and feeling)
     POST /api/unload   free graphics memory now (loads again when next needed)
     POST /api/device   {"device": "cuda"|"cpu"|"auto"}  where the models run
     POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
@@ -33,7 +35,8 @@ PORT = 47830
 MAX_TEXT = 4000
 MAX_AUDIO = 60 << 20  # 60 MB of uploaded audio
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
-FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural"]
+FEATURES = ["speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural", "convert"]
+MAX_CONVERT_SECS = 30
 
 
 def wav_bytes(audio, sr):
@@ -315,6 +318,49 @@ class VoiceServer:
             return mp3_bytes(audio, sr), "audio/mpeg"
         return wav_bytes(audio, sr), "audio/wav"
 
+    def convert(self, data, voice_name):
+        """Re-voice a short recording (a line, a grunt, a laugh…) as one of the saved voices."""
+        import soundfile as sf
+
+        from engine import REF_SR, TEMP_DIR
+
+        voice = self._voice(voice_name)
+        if not self.ready:
+            raise RuntimeError("Mynah's voice engine is still starting.")
+        audio, sr = read_wav(data)
+        y = np.asarray(audio, dtype=np.float32)
+        if sr != REF_SR:
+            import librosa
+            y = librosa.resample(y, orig_sr=sr, target_sr=REF_SR)
+        if len(y) < REF_SR * 0.08:
+            raise ValueError("That sound is too short to change.")
+        if len(y) > REF_SR * MAX_CONVERT_SECS:
+            raise ValueError(f"Sounds up to {MAX_CONVERT_SECS} seconds can be changed here.")
+        peak = float(np.max(np.abs(y))) or 1.0
+        pad = np.zeros(int(REF_SR * 0.15), dtype=np.float32)
+        y = np.concatenate([pad, y / peak * 0.9, pad])   # the model likes a little room around a sound
+        eng = self.engine
+
+        def say(msg):
+            eng.stage = msg
+
+        src = TEMP_DIR / f"server_convert_{threading.get_ident()}.wav"
+        try:
+            sf.write(src, y, REF_SR)
+            with eng.lock:
+                vc = eng._voice_changer(say)  # noqa: SLF001
+                eng._vc_target(vc, voice)  # noqa: SLF001
+                res = vc.generate(str(src))
+        finally:
+            eng.stage = ""
+            src.unlink(missing_ok=True)
+        res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
+                         dtype=np.float32).reshape(-1)
+        out_sr = int(getattr(vc, "sr", 24000))
+        import audiofx
+        res = audiofx.normalize_peak(res, 0.9)
+        return wav_bytes(res, out_sr)
+
     def warm(self, req):
         from engine import STYLES
 
@@ -442,6 +488,15 @@ class VoiceServer:
                 path = self.path.split("?")[0]
                 client = str(self.headers.get("X-Mynah-Client"))[:40]
                 try:
+                    if path == "/api/convert":
+                        data = self._body(MAX_AUDIO)
+                        if server.on_request:
+                            server.on_request(client, "changing a voice")
+                        voice = ""
+                        if "voice=" in self.path:
+                            from urllib.parse import unquote
+                            voice = unquote(self.path.split("voice=", 1)[1].split("&")[0])[:120]
+                        return self._send(200, server.convert(data, voice), "audio/wav")
                     if path in ("/api/listen", "/api/mp3"):
                         data = self._body(MAX_AUDIO)
                         if path == "/api/listen":
