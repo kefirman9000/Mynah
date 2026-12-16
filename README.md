@@ -18,9 +18,9 @@ After that, just double-click `Start Mynah.bat` whenever you want to use it.
 
 ## How to use
 
-1. **Choose a voice** (tip: just **drag audio files onto the window**)
+1. **Choose a voice** (tip: just **drag audio or video files onto the window**)
    - **🎤 Record** — read the short text on screen into your mic (about 15 seconds), click **Listen** to check, then **Use this** and give it a name.
-   - **📁 From files** — pick one or more audio files of ONE person talking (10–20 seconds total, no music or background noise).
+   - **📁 From files** — pick one or more audio **or video** files of ONE person talking (10–20 seconds total, no music or background noise). Videos (mp4, mov, mkv, webm, avi…) work too: Mynah takes the sound out of them for you.
    - Click **▶ Hear it** to check a saved voice.
 2. **Type what it should say** — any length, or drag a `.txt` file onto the window. Pick a speaking style if you like (Normal, Calm, Expressive, Very dramatic).
 3. **Press SPEAK** — it plays automatically and is saved as **MP3** or **WAV** (pick next to *File type*). Use **💾 Save as…** to put a copy somewhere else, or **📂 Open folder** to see everything you've made.
@@ -53,7 +53,15 @@ Pick one above the SPEAK button:
 All three are licensed for commercial use (Chatterbox: MIT, Qwen3-TTS: Apache 2.0).
 
 ### Merge voices
-Click **🧬 Merge**, tick two or more voices, and use the sliders to set how much of each you want. Click **▶ Preview**, adjust, then **💾 Save voice**. The merged voice shows up in your list like any other. Similar voices blend best; the strongest voice also sets the rhythm. Merging uses the Chatterbox engines. With Qwen3-TTS, a merged voice speaks as its strongest voice.
+Click **🧬 Merge** to open the merge screen (**← Back** or Esc goes back). It has two tabs:
+
+- **Blend voices**: tick two or more voices and use the sliders to set how much of each you want (▶ next to a voice plays it). Options:
+  - **Rhythm and texture come from**: the strongest voice, or any voice you pick.
+  - **Blend the sound** (tone) and **Blend the way they talk** (accent, delivery): untick one to keep that part from the main voice only.
+  - **Even out**, **🎲 Surprise me** and **Clear** for the sliders, and **Edit a merged voice** to load one you saved and change it.
+
+  Click **▶ Preview**, adjust, then **💾 Save voice**. Similar voices blend best. Blending uses the Chatterbox engines. With Qwen3-TTS, a merged voice speaks as its main voice.
+- **Combine clean parts**: make ONE voice from the best bits of several sources. Add videos or recordings (**📁 Add files**, or drag them onto the screen) or your saved voices, and use the sliders to set how much comes from each. Click **🔍 Find clean parts**: Mynah skips silence, music and other speakers and ticks the cleanest parts. Click ▶ to hear a part, untick the ones you don't like and use ↑ ↓ to order them (the top ones count most). Then **▶ Preview** and **💾 Save voice**. Works with every engine.
 
 ### Pronunciations
 Click **🗣 Pronunciations** and add words that come out wrong, spelled the way they sound (for example `GIF → jif`). They're used for every voice and engine. Use ▶ to test.

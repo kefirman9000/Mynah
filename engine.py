@@ -38,6 +38,10 @@ STYLES = {
 }
 
 AUDIO_TYPES = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac", ".wma", ".opus")
+VIDEO_TYPES = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".ts",
+               ".mts", ".3gp")
+VOICE_SOURCE_TYPES = AUDIO_TYPES + VIDEO_TYPES  # what can be dropped/picked to make a voice
+MAX_SOURCE_MINUTES = 30  # longer videos: only the start is read (plenty to find a clear 20 s)
 TEMP_DIR = APP_DIR / "temp"
 TEMP_DIR.mkdir(exist_ok=True)
 TAG_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(.*)$")
@@ -237,6 +241,62 @@ def write_audio(path, data, sr):
         return path
 
 
+def ffmpeg_exe():
+    """ffmpeg bundled with imageio-ffmpeg, else one on PATH, else None."""
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001
+        return shutil.which("ffmpeg")
+
+
+def extract_audio(src, dest, sr=REF_SR, max_minutes=None):
+    """Take the sound out of a video (or an audio file soundfile can't read) as mono WAV."""
+    exe = ffmpeg_exe()
+    if not exe:
+        raise ValueError("Mynah needs ffmpeg to read this file. Close Mynah and double-click setup.bat "
+                         "to install it, then try again.")
+    cmd = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(src)]
+    if max_minutes:
+        cmd += ["-t", str(int(max_minutes * 60))]
+    cmd += ["-vn", "-sn", "-dn", "-ac", "1", "-ar", str(int(sr)), "-c:a", "pcm_s16le", "-f", "wav", str(dest)]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                       creationflags=flags)
+    err = (r.stderr or "").strip()
+    if r.returncode != 0 or not Path(dest).exists() or Path(dest).stat().st_size <= 44:
+        if "does not contain any stream" in err or "matches no streams" in err or not err:
+            raise ValueError(f"{Path(src).name} has no sound in it.")
+        raise ValueError(f"Couldn't read the sound from {Path(src).name}.\n\n{err[-400:]}")
+    return Path(dest)
+
+
+def load_voice_source(path, sr=REF_SR, tmp_name="source.wav"):
+    """Load an audio or video file as mono float32 at `sr`.
+
+    Returns (audio, wav_path_or_None, note_or_None). wav_path is set when the sound had to be
+    taken out with ffmpeg (videos, or audio formats soundfile can't open).
+    """
+    import librosa
+
+    path = Path(path)
+    is_video = path.suffix.lower() in VIDEO_TYPES
+    if not is_video:
+        try:
+            y, _ = librosa.load(str(path), sr=sr, mono=True)
+            return y, None, None
+        except Exception:  # noqa: BLE001  - e.g. m4a/aac/wma without ffmpeg on PATH: decode it ourselves
+            pass
+    out = TEMP_DIR / tmp_name
+    extract_audio(path, out, sr=sr, max_minutes=MAX_SOURCE_MINUTES)
+    y, _ = librosa.load(str(out), sr=sr, mono=True)
+    note = None
+    if len(y) >= (MAX_SOURCE_MINUTES * 60 - 1) * sr:
+        note = f"used the first {MAX_SOURCE_MINUTES} minutes of {path.name}"
+    return y, out, note
+
+
 def convert_audio(src, dest):
     """Copy/convert a finished WAV to WAV or MP3."""
     import soundfile as sf
@@ -254,6 +314,7 @@ class Engine:
         self.device = None
         self.prefer = None         # None (best available) or "cpu" / "cuda"
         self._conds = {}           # (engine, voice, exaggeration, *merged voices) -> prepared conditionals
+        self._src_audio = {}       # combine screen: source index -> audio
         self.lock = threading.RLock()  # the window and the voice server take turns on the model
         self.stage = ""            # what loading is doing right now (shown to other apps)
         self.last_error = ""       # why the last load failed (shown to other apps)
@@ -423,26 +484,43 @@ class Engine:
             raise ValueError("Please type a name for the voice.")
         vdir = VOICES_DIR / name
         samples_dir = vdir / "samples"
+        fresh = not vdir.exists()
         samples_dir.mkdir(parents=True, exist_ok=True)
 
         gap = np.zeros(int(0.25 * REF_SR), dtype=np.float32)
         pieces = []
+        notes = []
         for i, p in enumerate(paths):
-            say(f"Reading {Path(p).name}…")
+            is_video = Path(p).suffix.lower() in VIDEO_TYPES
+            say(f"Taking the sound from {Path(p).name}…" if is_video else f"Reading {Path(p).name}…")
             try:
-                y, _ = librosa.load(str(p), sr=REF_SR, mono=True)
+                y, wav, note = load_voice_source(p, REF_SR, tmp_name=f"source_{i}.wav")
+            except ValueError:
+                if fresh:
+                    shutil.rmtree(vdir, ignore_errors=True)
+                raise
             except Exception as e:  # noqa: BLE001
+                if fresh:
+                    shutil.rmtree(vdir, ignore_errors=True)
                 raise ValueError(f"Couldn't open {Path(p).name}.\n\n{e}") from e
+            if note:
+                notes.append(note)
             y, _ = librosa.effects.trim(y, top_db=35)
             if len(y) < REF_SR * 0.5:
+                if wav:
+                    Path(wav).unlink(missing_ok=True)
                 continue
-            shutil.copy(p, samples_dir / f"{i + 1:02d}{Path(p).suffix}")
+            if is_video and wav:  # keep the sound only - no need to store a copy of the whole video
+                shutil.move(str(wav), samples_dir / f"{i + 1:02d}.wav")
+            else:
+                shutil.copy(p, samples_dir / f"{i + 1:02d}{Path(p).suffix}")
+                if wav:
+                    Path(wav).unlink(missing_ok=True)
             pieces += [y.astype(np.float32), gap]
         if not pieces:
             shutil.rmtree(vdir, ignore_errors=True)
             raise ValueError("Those files had no usable speech (each needs at least half a second).")
 
-        notes = []
         audio = np.concatenate(pieces)
         if len(audio) / REF_SR > 30:
             say("Finding the clearest part…")
@@ -507,6 +585,29 @@ class Engine:
         return self.merge_parts(name) is not None
 
     @staticmethod
+    def merge_options(name):
+        """Extra merge settings saved with a merged voice (see _clean_options)."""
+        try:
+            data = json.loads((VOICES_DIR / name / "merge.json").read_text(encoding="utf-8"))
+            return Engine._clean_options(data.get("options"))
+        except (OSError, ValueError):
+            return Engine._clean_options(None)
+
+    @staticmethod
+    def _clean_options(opts):
+        """main: voice whose sample sets rhythm & texture ("" = strongest);
+        blend_tone: mix the sound of the voices; blend_accent: mix the way they speak."""
+        opts = opts or {}
+        return {"main": str(opts.get("main") or ""),
+                "blend_tone": bool(opts.get("blend_tone", True)),
+                "blend_accent": bool(opts.get("blend_accent", True))}
+
+    @staticmethod
+    def _main_part(parts, opts):
+        names = [p["voice"] for p in parts]
+        return opts["main"] if opts["main"] in names else parts[0]["voice"]
+
+    @staticmethod
     def _normalize_parts(parts):
         parts = [{"voice": p["voice"], "weight": float(p["weight"])} for p in parts if float(p["weight"]) > 0]
         total = sum(p["weight"] for p in parts)
@@ -516,7 +617,7 @@ class Engine:
             p["weight"] = round(p["weight"] / total, 4)
         return sorted(parts, key=lambda p: p["weight"], reverse=True)
 
-    def save_merged_voice(self, name, parts):
+    def save_merged_voice(self, name, parts, options=None):
         name = self.clean_name(name)
         if not name:
             raise ValueError("Please type a name for the merged voice.")
@@ -528,18 +629,152 @@ class Engine:
                 raise ValueError(f"Voice “{p['voice']}” is missing.")
         if name in [p["voice"] for p in parts]:
             raise ValueError("Give the merged voice a new name (not one of the voices being merged).")
+        opts = self._clean_options(options)
+        if not opts["blend_tone"] and not opts["blend_accent"]:
+            raise ValueError("Tick at least one of “Blend the sound” or “Blend the way they talk”.")
+        main = self._main_part(parts, opts)
+        if (VOICES_DIR / name / "reference.wav").exists() and not self.is_merged(name):
+            raise ValueError(f"“{name}” is already one of your own voices. Pick a different name, "
+                             "or delete that voice first.")
         vdir = VOICES_DIR / name
         if vdir.exists():
             shutil.rmtree(vdir)
         vdir.mkdir(parents=True)
-        # the strongest voice's audio is used for "Hear it" and by Qwen3-TTS
-        shutil.copy(self.reference_path(parts[0]["voice"]), vdir / "reference.wav")
-        (vdir / "merge.json").write_text(json.dumps({"parts": parts}, indent=2), encoding="utf-8")
+        # the main voice's audio is used for "Hear it" and by Qwen3-TTS
+        shutil.copy(self.reference_path(main), vdir / "reference.wav")
+        (vdir / "merge.json").write_text(json.dumps({"parts": parts, "options": opts}, indent=2),
+                                         encoding="utf-8")
         mix = " + ".join(f"{round(p['weight'] * 100)}% {p['voice']}" for p in parts)
         (vdir / "info.json").write_text(json.dumps(
             {"name": name, "merged": True, "mix": mix, "created": time.strftime("%Y-%m-%d %H:%M")}, indent=2))
         self._forget(name)
         return name, mix
+
+    # ---- one voice from the clean parts of several sources
+    def analyze_sources(self, sources, target=18.0, skip_other_speakers=True, skip_music=True,
+                        progress=None):
+        """sources: [{"path": file, "weight": number}] (audio, video or a saved voice's file).
+
+        Returns (pieces, notes). Each piece: {"src": index, "name", "s", "e" (seconds), "score", "why",
+        "use": bool}. Pieces the picker chose come first (in voice order) with use=True,
+        then the rest, best first, with use=False.
+        """
+        import audiofx
+
+        say = progress or (lambda m: None)
+        self._src_audio = {}
+        scored, notes = [], []
+        for i, src in enumerate(sources):
+            path = Path(src["path"])
+            say(f"Reading {path.name} ({i + 1} of {len(sources)})…")
+            y, wav, note = load_voice_source(path, REF_SR, tmp_name=f"combine_{i}.wav")
+            if wav:
+                Path(wav).unlink(missing_ok=True)
+            if note:
+                notes.append(note)
+            self._src_audio[i] = y.astype(np.float32)
+            say(f"Finding clean parts in {path.name}…")
+            regs = audiofx.score_regions(self._src_audio[i], REF_SR, skip_other_speakers, skip_music)
+            if not regs and len(y) >= REF_SR * 0.8:  # short clip with no pauses: use it whole
+                regs = [{"s": 0, "e": len(y), "score": 0.0, "why": ""}]
+            scored.append({"regions": regs, "weight": src.get("weight", 1.0)})
+        if not any(sc["regions"] for sc in scored):
+            raise ValueError("No usable speech found in those files.")
+        chosen = audiofx.pick_across(scored, REF_SR, target=target)
+        chosen_ids = {(i, r["s"]) for i, r in chosen}
+        rest = [(i, r) for i, sc in enumerate(scored) for r in sc["regions"] if (i, r["s"]) not in chosen_ids]
+        rest.sort(key=lambda t: t[1]["score"], reverse=True)
+
+        def piece(i, r, use):
+            return {"src": i, "name": sources[i].get("title") or Path(sources[i]["path"]).name, "s": r["s"] / REF_SR, "e": r["e"] / REF_SR,
+                    "score": round(r["score"], 1), "why": r.get("why", ""), "use": use}
+        return [piece(i, r, True) for i, r in chosen] + [piece(i, r, False) for i, r in rest], notes
+
+    def piece_audio(self, piece):
+        y = self._src_audio[piece["src"]]
+        return y[int(piece["s"] * REF_SR):int(piece["e"] * REF_SR)]
+
+    def build_reference(self, pieces, clean=True):
+        """Join the ticked pieces (in order) into one voice sample."""
+        import audiofx
+
+        use = [pc for pc in pieces if pc.get("use")]
+        if not use:
+            raise ValueError("Tick at least one part to use.")
+        gap = np.zeros(int(0.25 * REF_SR), dtype=np.float32)
+        audio = np.concatenate([x for pc in use for x in (self.piece_audio(pc), gap)])
+        audio = audio[: int(MAX_REF_SECONDS * REF_SR)]
+        if len(audio) < REF_SR * 2:
+            raise ValueError("The ticked parts are too short. Tick a few more (aim for 10–20 seconds).")
+        if clean:
+            audio = audiofx.clean_noise(audio, REF_SR)
+        return audiofx.normalize_peak(np.asarray(audio, dtype=np.float32), 0.95)
+
+    def preview_reference(self, ref, text, style="Normal"):
+        """Speak `text` with a voice sample that isn't saved yet. Returns a WAV path."""
+        import soundfile as sf
+
+        self.ensure_loaded()
+        exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
+        ref = np.asarray(ref, dtype=np.float32)
+        if self.engine_name == "Chatterbox Turbo" and len(ref) / REF_SR <= TURBO_MIN_REF:
+            gap = np.zeros(int(0.3 * REF_SR), dtype=np.float32)
+            ref = np.concatenate([np.concatenate([ref, gap])] * (int(TURBO_MIN_REF / max(len(ref) / REF_SR, 0.5)) + 2))
+        # a new file name each time: Qwen3-TTS remembers voice samples by file name
+        for old in TEMP_DIR.glob("combine_ref_*.wav"):
+            old.unlink(missing_ok=True)
+        ref_path = TEMP_DIR / f"combine_ref_{int(time.time() * 1000)}.wav"
+        sf.write(ref_path, ref, REF_SR)
+        text = apply_pronunciations(text)
+        if self.engine_name == "Qwen3-TTS":
+            with self.lock:
+                audio, sr = self.qwen.generate(strip_sound_tags(text), ref_path, "", temp, TEMP_DIR / "qwen_line.wav")
+            return write_audio(TEMP_DIR / "combine_preview.wav", audio, sr)
+        import torch
+
+        with self.lock, torch.inference_mode():
+            if self.engine_name == "Chatterbox Turbo":
+                self.model.prepare_conditionals(str(ref_path))
+                wav = self.model.generate(text, temperature=temp)
+            else:
+                self.model.prepare_conditionals(str(ref_path), exaggeration=exag)
+                wav = self.model.generate(strip_sound_tags(text), exaggeration=exag, cfg_weight=cfg,
+                                          temperature=temp)
+        return write_audio(TEMP_DIR / "combine_preview.wav", wav.squeeze(0).detach().cpu().numpy(), self.model.sr)
+
+    def save_combined_voice(self, name, pieces, sources, clean=True):
+        import soundfile as sf
+
+        name = self.clean_name(name)
+        if not name:
+            raise ValueError("Please type a name for the voice.")
+        if self.is_merged(name):
+            raise ValueError(f"“{name}” is a merged voice. Pick a different name.")
+        ref = self.build_reference(pieces, clean)
+        vdir = VOICES_DIR / name
+        if vdir.exists():
+            shutil.rmtree(vdir)
+        (vdir / "samples").mkdir(parents=True)
+        use = [pc for pc in pieces if pc.get("use")]
+        for k, pc in enumerate(use):
+            sf.write(vdir / "samples" / f"{k + 1:02d}.wav", self.piece_audio(pc), REF_SR)
+        sf.write(vdir / "reference.wav", ref, REF_SR)
+        secs = len(ref) / REF_SR
+        from_names = sorted({Path(sources[pc["src"]]["path"]).name for pc in use})
+        (vdir / "info.json").write_text(json.dumps(
+            {"name": name, "files": len(from_names), "seconds": round(secs, 1), "cleaned": bool(clean),
+             "combined_from": from_names, "parts": len(use),
+             "notes": [f"{len(use)} clean parts from {len(from_names)} source{'s' if len(from_names) != 1 else ''}"],
+             "created": time.strftime("%Y-%m-%d %H:%M")}, indent=2))
+        self._forget(name)
+        return name, secs
+
+    @staticmethod
+    def voice_source_files(name):
+        """Original files of a saved voice (for using it as a source); falls back to its sample."""
+        sdir = VOICES_DIR / name / "samples"
+        files = sorted(p for p in sdir.iterdir() if p.suffix.lower() in VOICE_SOURCE_TYPES) if sdir.exists() else []
+        return files or [Engine.reference_path(name)]
 
     # ---- preparing voices for Chatterbox / Turbo
     def _ref_for_model(self, voice):
@@ -580,24 +815,28 @@ class Engine:
         acc = acc / np.maximum(np.linalg.norm(acc, axis=-1, keepdims=True), 1e-8) * target
         return torch.from_numpy(acc.astype(np.float32)).to(dtype=ref.dtype, device=ref.device)
 
-    def _merged_conds(self, parts, exag):
+    def _merged_conds(self, parts, exag, options=None):
         parts = self._normalize_parts(parts)
-        prepared = [(p["weight"], self._prepare(p["voice"], exag)) for p in parts]
-        main = prepared[0][1]  # strongest voice: keeps its speaking sample (rhythm, texture)
+        opts = self._clean_options(options)
+        main_name = self._main_part(parts, opts)
+        prepared = [(p["weight"], self._prepare(p["voice"], exag), p["voice"]) for p in parts]
+        main = next(c for _, c, v in prepared if v == main_name)  # keeps its speaking sample (rhythm, texture)
         t3 = copy.copy(main.t3)
-        t3.speaker_emb = self._blend([(c.t3.speaker_emb, w) for w, c in prepared])
+        if opts["blend_accent"]:  # how they talk: accent, delivery
+            t3.speaker_emb = self._blend([(c.t3.speaker_emb, w) for w, c, _ in prepared])
         gen = dict(main.gen)
-        if all("embedding" in c.gen for _, c in prepared):
-            gen["embedding"] = self._blend([(c.gen["embedding"], w) for w, c in prepared])
+        if opts["blend_tone"] and all("embedding" in c.gen for _, c, _ in prepared):  # the sound of the voice
+            gen["embedding"] = self._blend([(c.gen["embedding"], w) for w, c, _ in prepared])
         return type(main)(t3, gen)
 
     def _use_voice(self, voice, exag):
         exag_key = exag if self.engine_name == "Chatterbox" else 0
         parts = self.merge_parts(voice)
         members = tuple(p["voice"] for p in parts) if parts else ()
-        key = (self.engine_name, voice, exag_key, *members)
+        opts = self.merge_options(voice) if parts else None
+        key = (self.engine_name, voice, exag_key, *members, json.dumps(opts, sort_keys=True))
         if key not in self._conds:
-            self._conds[key] = self._merged_conds(parts, exag) if parts else self._prepare(voice, exag)
+            self._conds[key] = self._merged_conds(parts, exag, opts) if parts else self._prepare(voice, exag)
         self.model.conds = self._conds[key]
 
     # ------------------------------------------------------------ text
@@ -673,7 +912,8 @@ class Engine:
             if not spoken:
                 return np.zeros(int(self.sr * 0.4), dtype=np.float32), self.sr
             parts = self.merge_parts(voice)
-            base = parts[0]["voice"] if parts else voice  # Qwen can't merge: uses the strongest voice
+            # Qwen can't merge: it uses the main (strongest) voice
+            base = self._main_part(self._normalize_parts(parts), self.merge_options(voice)) if parts else voice
             out = TEMP_DIR / "qwen_line.wav"
             return self.qwen.generate(spoken, self.reference_path(base), self.transcript(base), temp, out)
 
@@ -785,7 +1025,7 @@ class Engine:
         audio = self._generate(voice, text, style)
         return write_audio(TEMP_DIR / "preview.wav", audio, self.sr)
 
-    def preview_merge(self, parts, text, style="Normal"):
+    def preview_merge(self, parts, text, style="Normal", options=None):
         self.ensure_loaded()
         if self.qwen is not None or self.model is None:
             raise RuntimeError("Merging works with the Chatterbox and Chatterbox Turbo engines. "
@@ -794,7 +1034,7 @@ class Engine:
 
         exag, cfg, temp = STYLES.get(style, STYLES["Normal"])
         with self.lock, torch.inference_mode():
-            self.model.conds = self._merged_conds(parts, exag)
+            self.model.conds = self._merged_conds(parts, exag, options)
             if self.engine_name == "Chatterbox Turbo":
                 wav = self.model.generate(apply_pronunciations(text), temperature=temp)
             else:

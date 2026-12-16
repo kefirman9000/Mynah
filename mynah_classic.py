@@ -1,6 +1,6 @@
 """Mynah classic window (fallback if the modern window cannot start).
 
-Step 1: pick a voice (or make one from audio files)
+Step 1: pick a voice (or make one from audio or video files)
 Step 2: type what it should say
 Step 3: press SPEAK
 """
@@ -20,7 +20,7 @@ import numpy as np
 
 import audiofx
 import updater
-from engine import AUDIO_TYPES, OUTPUT_DIR, STYLES, TEMP_DIR, Engine, convert_audio
+from engine import AUDIO_TYPES, VIDEO_TYPES, VOICE_SOURCE_TYPES, OUTPUT_DIR, STYLES, TEMP_DIR, Engine, convert_audio
 
 BG = "#f4f5f7"
 CARD = "#ffffff"
@@ -556,8 +556,10 @@ class App:
     # ------------------------------------------------------------ voices
     def new_voice(self):
         files = filedialog.askopenfilenames(
-            title="Pick audio files of ONE person talking",
-            filetypes=[("Audio files", " ".join(f"*{t}" for t in AUDIO_TYPES)), ("All files", "*.*")])
+            title="Pick audio or video files of ONE person talking",
+            filetypes=[("Audio & video files", " ".join(f"*{t}" for t in VOICE_SOURCE_TYPES)),
+                       ("Audio files", " ".join(f"*{t}" for t in AUDIO_TYPES)),
+                       ("Video files", " ".join(f"*{t}" for t in VIDEO_TYPES)), ("All files", "*.*")])
         if not files:
             return
         self._name_and_make(list(files), Path(files[0]).stem.replace("_", " ")[:30])
@@ -630,7 +632,7 @@ class App:
         voice = self.voice_var.get()
         text = self.text.get("1.0", "end").strip()
         if voice not in Engine.list_voices():
-            messagebox.showinfo("Mynah", "Step 1 first: click “New voice” and pick some audio files.")
+            messagebox.showinfo("Mynah", "Step 1 first: click “New voice” and pick some audio or video files.")
             return
         if not text:
             messagebox.showinfo("Mynah", "Step 2 first: type something for the voice to say.")

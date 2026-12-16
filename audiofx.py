@@ -125,21 +125,16 @@ def clean_noise(y, sr):
 
 # ====================================================================== 3. best-part picker
 
-def pick_best(y, sr, target=18.0, min_input=30.0):
-    """From long audio, keep the clearest ~target seconds of the main speaker.
+def score_regions(y, sr, skip_other_speakers=True, skip_music=True, piece=5.0):
+    """Cut speech into pieces of up to `piece` seconds and score how clean each one is.
 
-    Skips silence, very noisy or clipped bits, music-like bits and parts that sound
-    like a different person. Short audio (< min_input s) is returned as-is.
-    Returns (audio, info_text).
+    Returns a list of dicts: s, e (samples), score, plus why a piece scored low
+    ("other speaker", "music?", "noisy", "clipped") in "why".
     """
     import librosa
 
-    total = len(y) / sr
-    if total < min_input:
-        return y, ""
-
     intervals = librosa.effects.split(y, top_db=30, frame_length=2048, hop_length=512)
-    # merge regions separated by short pauses, then cut long ones into ~5 s pieces
+    # merge regions separated by short pauses, then cut long ones into ~piece-second bits
     merged = []
     for s, e in intervals:
         if merged and (s - merged[-1][1]) < 0.35 * sr:
@@ -148,14 +143,14 @@ def pick_best(y, sr, target=18.0, min_input=30.0):
             merged.append([s, e])
     regions = []
     for s, e in merged:
-        step = int(5 * sr)
+        step = int(piece * sr)
         while e - s > step * 1.5:
             regions.append((s, s + step))
             s += step
         if e - s >= 0.8 * sr:
             regions.append((s, e))
     if not regions:
-        return y, ""
+        return []
 
     frame_rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
     floor_db = float(np.percentile(_db(frame_rms), 10))
@@ -169,10 +164,10 @@ def pick_best(y, sr, target=18.0, min_input=30.0):
         mfcc = librosa.feature.mfcc(y=seg, sr=sr, n_mfcc=13)
         # speech changes pitch/timbre a lot; steady music & tones don't
         variability = float(np.mean(np.std(mfcc[1:], axis=1)))
-        feats.append({"s": s, "e": e, "snr": rms_db - floor_db, "flat": flat, "clip": clip,
+        feats.append({"s": int(s), "e": int(e), "snr": rms_db - floor_db, "flat": flat, "clip": clip,
                       "var": variability, "mfcc": mfcc.mean(axis=1)})
 
-    # main speaker = median voice; drop regions that sound like someone else
+    # main speaker = median voice; regions that sound like someone else score lower
     means = np.stack([f["mfcc"] for f in feats])
     center = np.median(means, axis=0)
     dist = np.linalg.norm(means - center, axis=1)
@@ -180,13 +175,37 @@ def pick_best(y, sr, target=18.0, min_input=30.0):
     limit = np.median(dist) + 3.0 * mad
     var_med = np.median([f["var"] for f in feats])
 
+    out = []
     for f, d in zip(feats, dist):
         score = f["snr"] - 25 * f["flat"] - 60 * f["clip"]
-        if f["var"] < 0.6 * var_med:  # too steady: likely music / tone
+        why = []
+        if skip_music and f["var"] < 0.6 * var_med:  # too steady: likely music / tone
             score -= 10
-        if d > limit:
+            why.append("music?")
+        if skip_other_speakers and d > limit and len(feats) >= 4:
             score -= 25
-        f["score"] = score
+            why.append("other speaker")
+        if f["clip"] > 0.002:
+            why.append("clipped")
+        if f["snr"] < 12:
+            why.append("noisy")
+        out.append({"s": f["s"], "e": f["e"], "score": float(score), "why": ", ".join(why)})
+    return out
+
+
+def pick_best(y, sr, target=18.0, min_input=30.0):
+    """From long audio, keep the clearest ~target seconds of the main speaker.
+
+    Skips silence, very noisy or clipped bits, music-like bits and parts that sound
+    like a different person. Short audio (< min_input s) is returned as-is.
+    Returns (audio, info_text).
+    """
+    total = len(y) / sr
+    if total < min_input:
+        return y, ""
+    feats = score_regions(y, sr)
+    if not feats:
+        return y, ""
 
     chosen, used = [], 0.0
     for f in sorted(feats, key=lambda f: f["score"], reverse=True):
@@ -203,6 +222,62 @@ def pick_best(y, sr, target=18.0, min_input=30.0):
     info = f"picked the clearest {used:.0f} s out of {total / 60:.1f} min" if total >= 90 else \
         f"picked the clearest {used:.0f} s out of {total:.0f} s"
     return out, info
+
+
+def pick_across(sources, sr, target=18.0, min_score=None):
+    """Choose the cleanest pieces from several sources.
+
+    sources: list of {"regions": [...from score_regions], "weight": float}.
+    Each source gets a share of `target` seconds by weight; a source that runs short
+    hands its leftover time to the others. Returns a list of (source_index, region)
+    in the order they should go into the voice: the best piece of each source first
+    (round-robin), because the start of a voice sample counts most.
+    """
+    weights = [max(0.0, float(src.get("weight", 1.0))) for src in sources]
+    total_w = sum(weights) or 1.0
+    pools = []
+    for i, src in enumerate(sources):
+        regs = sorted(src["regions"], key=lambda r: r["score"], reverse=True)
+        if min_score is not None:
+            regs = [r for r in regs if r["score"] >= min_score]
+        pools.append(regs if weights[i] > 0 else [])
+    budget = [target * w / total_w for w in weights]
+    picked = [[] for _ in sources]
+    used = [0.0] * len(sources)
+
+    gap = 0.25  # pause put between pieces
+
+    def take(i, limit):
+        k = 0
+        while k < len(pools[i]) and used[i] < limit:
+            r = pools[i][k]
+            dur = (r["e"] - r["s"]) / sr + gap
+            if used[i] + dur > limit + 1.0 and picked[i]:  # would overshoot: try a shorter good piece
+                k += 1
+                continue
+            picked[i].append(pools[i].pop(k))
+            used[i] += dur
+
+    for i in range(len(sources)):
+        take(i, budget[i])
+    for _ in range(3):  # hand leftover time to sources that still have good pieces
+        left = target - sum(used)
+        if left <= 0.5:
+            break
+        open_ = [i for i in range(len(sources)) if pools[i]]
+        if not open_:
+            break
+        w_open = sum(weights[i] for i in open_) or 1.0
+        for i in open_:
+            take(i, used[i] + left * weights[i] / w_open)
+
+    order = []
+    depth = max((len(p) for p in picked), default=0)
+    for k in range(depth):
+        row = [(i, picked[i][k]) for i in range(len(sources)) if k < len(picked[i])]
+        row.sort(key=lambda t: weights[t[0]], reverse=True)
+        order += row
+    return order
 
 
 # ====================================================================== 5. enhance

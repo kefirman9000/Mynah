@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.6.0
+- 🧬 Merge is now a screen inside Mynah instead of a separate window (← Back or Esc returns). It has two tabs:
+  - **Blend voices**: sliders per voice with a ▶ to hear each one, plus new options: pick which voice sets the rhythm and texture, and choose whether to blend the sound (tone), the way they talk (accent, delivery), or both. Also Even out, Surprise me, Clear, a style for the preview, ↻ Play again, and "Edit a merged voice" to load and change one you saved.
+  - **Combine clean parts** (new): add videos, recordings or saved voices, set how much comes from each, and Mynah finds the cleanest bits of each (skipping other speakers, music and silence) and joins them into ONE voice. Listen to each part, untick or reorder them (the top ones count most), preview, then save. Dropping files on this screen adds them as sources.
+- 🎬 Make a voice from a video: drop or pick an mp4, mov, mkv, webm, avi, wmv, flv, m4v, mpg, ts or 3gp file and Mynah takes the sound out of it. Only the sound is kept in the voice's folder, not a copy of the video. Very long videos: the first 30 minutes are used to find the clearest part.
+- Audio files that wouldn't open on some PCs (m4a, aac, wma) now open too.
+- Mynah installs its own copy of ffmpeg for this (it sets this up automatically the next time you start it).
+
 ## 1.5.5
 - More natural reading through the voice server (AI Coding Manager, Stick Explainer, 3D Explainer, Shelf Reader):
   - Numbers, money, percentages, times, dates, years, fractions and units are read the way people say them. For example, "$3.50" is read as "three dollars and fifty cents", "10:30 pm" as "ten thirty PM", "the 1990s" as "the nineteen nineties" and "9/10" as "nine out of ten".

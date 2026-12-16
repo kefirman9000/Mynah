@@ -1,6 +1,6 @@
 """Mynah - simple voice cloning desktop app (modern window).
 
-Drag audio files anywhere onto the window to make a voice, drag a .txt file to load text.
+Drag audio or video files anywhere onto the window to make a voice, drag a .txt file to load text.
 If this window can't start, launch.py falls back to mynah_classic.py.
 """
 
@@ -22,7 +22,7 @@ import numpy as np
 import audiofx
 import updater
 import voiceserver
-from engine import (AUDIO_TYPES, DEFAULT_ENGINE, ENGINES, OUTPUT_DIR, SOUND_TAGS, STYLES, TEMP_DIR, Engine,
+from engine import (AUDIO_TYPES, VIDEO_TYPES, VOICE_SOURCE_TYPES, DEFAULT_ENGINE, ENGINES, OUTPUT_DIR, SOUND_TAGS, STYLES, TEMP_DIR, Engine,
                     convert_audio, load_pronunciations, qwen_installed, save_pronunciations)
 from mynah_classic import READ_ALOUD, REC_MAX, REC_SR, open_folder, play_wav, stop_audio
 
@@ -282,119 +282,598 @@ class RecordDialog(ctk.CTkToplevel):
         self.destroy()
 
 
-class MergeDialog(ctk.CTkToplevel):
-    """Pick 2+ voices, set how much of each, preview, save as a new voice."""
+class MergeScreen(ctk.CTkFrame):
+    """Full screen inside the main window (replaces the old pop-up).
+
+    Two tabs:
+      Blend voices        - mix saved voices with sliders and options, preview, save.
+      Combine clean parts - pick the cleanest bits from several files/voices into ONE voice.
+    """
+
+    MAX_SHOWN_UNUSED = 40  # long videos give hundreds of parts; show the best spare ones only
 
     def __init__(self, app):
-        super().__init__(app)
+        super().__init__(app, fg_color="transparent")
         self.app = app
-        self.title("Merge voices")
-        self.geometry("560x640")
-        self.resizable(False, True)
-        self.configure(fg_color=CARD)
         f = app.fonts
-        ctk.CTkLabel(self, text="🧬  Merge voices", font=f["h2"], text_color=TEXT,
-                     anchor="w").pack(fill="x", padx=22, pady=(18, 2))
-        ctk.CTkLabel(self, text="Tick two or more voices and slide to set how much of each you want. "
-                                "Similar voices blend best. The strongest voice also sets the rhythm.",
-                     font=f["small"], text_color=MUTED, wraplength=500, justify="left",
-                     anchor="w").pack(fill="x", padx=22)
+        self.f = f
+        self.rows = {}          # blend: voice -> (on, weight, pct label)
+        self.sources = []       # combine: [{"path", "weight"(DoubleVar), "label"}]
+        self.pieces = []        # combine: parts found by analyze_sources
+        self.piece_vars = []
+        self.last_preview = None
 
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=4, pady=(4, 6))
+        ctk.CTkButton(top, text="←  Back", width=90, height=34, font=f["button"], fg_color=SOFT,
+                      hover_color=SOFT_HOVER, text_color=TEXT, corner_radius=10,
+                      command=app.close_merge).pack(side="left")
+        ctk.CTkLabel(top, text="🧬  Merge voices", font=f["h1"], text_color=TEXT).pack(side="left", padx=14)
+        self.tab_var = tk.StringVar(value="Blend voices")
+        ctk.CTkSegmentedButton(top, values=["Blend voices", "Combine clean parts"], variable=self.tab_var,
+                               command=self.show_tab, font=f["button"], height=34).pack(side="right")
+
+        self.blend_tab = ctk.CTkFrame(self, fg_color="transparent")
+        self.combine_tab = ctk.CTkFrame(self, fg_color="transparent")
+        self._build_blend(self.blend_tab)
+        self._build_combine(self.combine_tab)
+        self.show_tab("Blend voices")
+
+    # ------------------------------------------------------------ helpers
+    def _columns(self, parent):
+        parent.grid_columnconfigure(0, weight=1, uniform="m")
+        parent.grid_columnconfigure(1, weight=1, uniform="m")
+        parent.grid_rowconfigure(0, weight=1)
+        left = ctk.CTkFrame(parent, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        right = ctk.CTkFrame(parent, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        return left, right
+
+    def _label(self, parent, text, muted=True, **kw):
+        return ctk.CTkLabel(parent, text=text, font=self.f["small"] if muted else self.f["body"],
+                            text_color=MUTED if muted else TEXT, anchor="w", justify="left", **kw)
+
+    def _menu(self, parent, var, values, command=None, width=200):
+        return ctk.CTkOptionMenu(parent, variable=var, values=values, width=width, height=32, command=command,
+                                 font=self.f["body"], dropdown_font=self.f["body"], fg_color=SOFT,
+                                 button_color=SOFT_HOVER, button_hover_color=DROP_BORDER, text_color=TEXT,
+                                 dynamic_resizing=False)
+
+    def show_tab(self, name):
+        self.tab_var.set(name)
+        (self.combine_tab if name == "Blend voices" else self.blend_tab).pack_forget()
+        (self.blend_tab if name == "Blend voices" else self.combine_tab).pack(fill="both", expand=True)
+
+    def refresh(self):
+        """Called each time the screen opens (voices may have changed)."""
+        self._fill_voice_rows()
+        self._update_saved_menus()
+        qwen = self.app.engine.engine_name == "Qwen3-TTS" or self.app.engine_name == "Qwen3-TTS"
+        self.qwen_note.configure(text="Blending needs Chatterbox or Chatterbox Turbo (pick it above SPEAK). "
+                                      "Qwen3-TTS uses only the main voice of a blend." if qwen else "")
+
+    def _bg(self, fn, done, busy_msg):
+        """Run fn() off the UI thread; done(ok, result) runs back on the UI thread."""
+        app = self.app
+        if app.busy:
+            return False
+        app.set_busy(True, busy_msg)
+        app.start_spinner()
+
+        def work():
+            try:
+                res, ok = fn(), True
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                res, ok = str(e), False
+
+            def finish():
+                app.stop_spinner()
+                app.set_busy(False, "")
+                done(ok, res)
+            app.events.put(("call", finish))
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    # ============================================================ blend tab
+    def _build_blend(self, tab):
+        left, right = self._columns(tab)
+        b = self.app.card(left, "1", "Pick voices and how much of each",
+                          "Tick two or more and drag the sliders. Similar voices blend best.", expand=True, wrap=480)
+        self.voice_box = ctk.CTkScrollableFrame(b, fg_color=SOFT, corner_radius=12)
+        self.voice_box.pack(fill="both", expand=True)
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        self.app.soft_button(row, "⚖  Even out", self.even_out, width=110).pack(side="left")
+        self.app.soft_button(row, "🎲  Surprise me", self.surprise, width=130).pack(side="left", padx=8)
+        self.app.soft_button(row, "✖  Clear", self.clear_blend, width=90).pack(side="left")
+        row2 = ctk.CTkFrame(b, fg_color="transparent")
+        row2.pack(fill="x", pady=(10, 0))
+        self._label(row2, "Edit a merged voice:").pack(side="left")
+        self.load_var = tk.StringVar(value="—")
+        self.load_menu = self._menu(row2, self.load_var, ["—"], command=self.load_merged, width=200)
+        self.load_menu.pack(side="left", padx=8)
+
+        o = self.app.card(right, "2", "Options")
+        self._label(o, "Rhythm and texture come from").pack(fill="x")
+        self.main_var = tk.StringVar(value="Strongest voice")
+        self.main_menu = self._menu(o, self.main_var, ["Strongest voice"], width=260)
+        self.main_menu.pack(anchor="w", pady=(2, 8))
+        self.tone_var = tk.BooleanVar(value=True)
+        self.accent_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(o, text="Blend the sound (tone, how deep or bright)", variable=self.tone_var,
+                        font=self.f["body"], text_color=TEXT).pack(anchor="w", pady=2)
+        ctk.CTkCheckBox(o, text="Blend the way they talk (accent, delivery)", variable=self.accent_var,
+                        font=self.f["body"], text_color=TEXT).pack(anchor="w", pady=2)
+        self._label(o, "Untick one to keep that part from the main voice only.").pack(fill="x", pady=(2, 0))
+        self.qwen_note = self._label(o, "", wraplength=440)
+        self.qwen_note.pack(fill="x", pady=(4, 0))
+
+        t = self.app.card(right, "3", "Try it and save", expand=True, wrap=480)
+        self.blend_ui = self._try_and_save(t, "Hi there! This is what our merged voice sounds like.",
+                                           self.blend_preview, self.blend_save, "e.g. Mix One")
+
+    def _try_and_save(self, parent, sentence, on_preview, on_save, placeholder):
+        ui = {}
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x")
+        self._label(row, "Test sentence").pack(side="left")
+        ui["style"] = tk.StringVar(value="Normal")
+        self._menu(row, ui["style"], list(STYLES), width=150).pack(side="right")
+        self._label(row, "Style").pack(side="right", padx=6)
+        ui["test"] = ctk.CTkTextbox(parent, height=70, font=self.f["body"], wrap="word", corner_radius=10,
+                                    border_width=1, border_color=CARD_BORDER)
+        ui["test"].insert("1.0", sentence)
+        ui["test"].pack(fill="x", pady=(4, 8))
+        self._label(parent, "Name for the new voice").pack(fill="x")
+        ui["name"] = ctk.CTkEntry(parent, height=34, font=self.f["body"], placeholder_text=placeholder)
+        ui["name"].pack(fill="x", pady=(2, 10))
+        btns = ctk.CTkFrame(parent, fg_color="transparent")
+        btns.pack(fill="x")
+        ui["preview"] = self.app.main_button(btns, "▶  Preview", on_preview, width=120)
+        ui["preview"].pack(side="left")
+        self.app.soft_button(btns, "↻  Play again", self.play_again, width=110).pack(side="left", padx=8)
+        self.app.main_button(btns, "💾  Save voice", on_save, color=GREEN, hover=GREEN_HOVER,
+                             width=130).pack(side="left")
+        ui["status"] = self._label(parent, "", muted=False, wraplength=440)
+        ui["status"].pack(fill="x", pady=(10, 0))
+        return ui
+
+    @staticmethod
+    def _say(ui, msg, color=MUTED):
+        ui["status"].configure(text=msg, text_color=color)
+
+    @staticmethod
+    def _test_text(ui):
+        return ui["test"].get("1.0", "end").strip() or "Hello there!"
+
+    def play_again(self):
+        if self.last_preview and Path(self.last_preview).exists():
+            play_wav(self.last_preview)
+
+    def _fill_voice_rows(self):
+        keep = {v: (on.get(), w.get()) for v, (on, w, _) in self.rows.items()}
+        for w in self.voice_box.winfo_children():
+            w.destroy()
         self.rows = {}
-        box = ctk.CTkScrollableFrame(self, fg_color=SOFT, corner_radius=12, height=230)
-        box.pack(fill="both", expand=True, padx=22, pady=12)
-        voices = [v for v in Engine.list_voices() if not app.engine.is_merged(v)]
+        voices = [v for v in Engine.list_voices() if not self.app.engine.is_merged(v)]
         if len(voices) < 2:
-            ctk.CTkLabel(box, text="You need at least two (non-merged) voices first.", font=f["body"],
-                         text_color=MUTED).pack(pady=30)
+            self._label(self.voice_box, "You need at least two of your own (not merged) voices first.\n"
+                                        "Tip: the “Combine clean parts” tab makes one voice from several files.",
+                        muted=False).pack(pady=30, padx=10)
         for v in voices:
-            row = ctk.CTkFrame(box, fg_color=ROW_BG, corner_radius=10)
+            was_on, was_w = keep.get(v, (False, 50.0))
+            row = ctk.CTkFrame(self.voice_box, fg_color=ROW_BG, corner_radius=10)
             row.pack(fill="x", padx=4, pady=3)
-            on = tk.BooleanVar(value=False)
-            weight = tk.DoubleVar(value=50)
-            pct = ctk.CTkLabel(row, text="", width=48, font=f["small"], text_color=MUTED)
-            ctk.CTkCheckBox(row, text=v, variable=on, width=150, font=f["body"], text_color=TEXT,
-                            command=self.update_pcts).pack(side="left", padx=10, pady=8)
-            ctk.CTkSlider(row, from_=0, to=100, number_of_steps=20, variable=weight, width=220,
-                          command=lambda _v: self.update_pcts()).pack(side="left", padx=6)
-            pct.pack(side="left", padx=6)
+            on = tk.BooleanVar(value=was_on)
+            weight = tk.DoubleVar(value=was_w)
+            ctk.CTkCheckBox(row, text=v, variable=on, width=170, font=self.f["body"], text_color=TEXT,
+                            command=self.update_blend).pack(side="left", padx=10, pady=8)
+            ctk.CTkButton(row, text="▶", width=32, height=28, fg_color=SOFT, hover_color=SOFT_HOVER,
+                          text_color=TEXT, font=self.f["body"],
+                          command=lambda v=v: self.hear(v)).pack(side="right", padx=(4, 8))
+            pct = ctk.CTkLabel(row, text="", width=44, font=self.f["small"], text_color=MUTED)
+            pct.pack(side="right")
+            ctk.CTkSlider(row, from_=0, to=100, number_of_steps=100, variable=weight,
+                          command=lambda _v: self.update_blend()).pack(side="right", fill="x", expand=True, padx=6)
             self.rows[v] = (on, weight, pct)
+        self.update_blend()
 
-        form = ctk.CTkFrame(self, fg_color="transparent")
-        form.pack(fill="x", padx=22)
-        ctk.CTkLabel(form, text="Test sentence", font=f["small"], text_color=MUTED, anchor="w").pack(fill="x")
-        self.test = ctk.CTkEntry(form, height=34, font=f["body"])
-        self.test.insert(0, "Hi there! This is what our merged voice sounds like.")
-        self.test.pack(fill="x", pady=(2, 8))
-        ctk.CTkLabel(form, text="Name for the new voice", font=f["small"], text_color=MUTED, anchor="w").pack(fill="x")
-        self.name = ctk.CTkEntry(form, height=34, font=f["body"], placeholder_text="e.g. Mix One")
-        self.name.pack(fill="x", pady=(2, 0))
-        self.status = ctk.CTkLabel(self, text="", font=f["small"], text_color=MUTED, wraplength=500,
-                                   justify="left", anchor="w")
-        self.status.pack(fill="x", padx=22, pady=(8, 0))
+    def _update_saved_menus(self):
+        merged = [v for v in Engine.list_voices() if self.app.engine.is_merged(v)]
+        self.load_menu.configure(values=["—"] + merged)
+        self.load_var.set("—")
+        own = [v for v in Engine.list_voices() if not self.app.engine.is_merged(v)]
+        self.add_voice_menu.configure(values=["＋ Add a saved voice"] + own)
+        self.add_voice_var.set("＋ Add a saved voice")
 
-        btns = ctk.CTkFrame(self, fg_color="transparent")
-        btns.pack(fill="x", padx=22, pady=16)
-        self.preview_btn = ctk.CTkButton(btns, text="▶  Preview", width=120, height=38, font=f["button"],
-                                         fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.preview)
-        self.preview_btn.pack(side="left")
-        ctk.CTkButton(btns, text="💾  Save voice", width=130, height=38, font=f["button"], fg_color=GREEN,
-                      hover_color=GREEN_HOVER, command=self.save).pack(side="left", padx=8)
-        ctk.CTkButton(btns, text="Close", width=80, height=38, font=f["body"], fg_color="transparent",
-                      hover_color=SOFT_HOVER, text_color=MUTED, command=self.destroy).pack(side="right")
-        self.update_pcts()
-        self.transient(app)
-        self.after(150, self._grab)
-
-    def _grab(self):
-        try:
-            self.grab_set()
-            self.lift()
-        except tk.TclError:
-            pass
-
-    def parts(self):
+    def blend_parts(self):
         return [{"voice": v, "weight": float(w.get())} for v, (on, w, _) in self.rows.items()
                 if on.get() and float(w.get()) > 0]
 
-    def update_pcts(self):
-        parts = self.parts()
+    def blend_options(self):
+        main = self.main_var.get()
+        return {"main": "" if main == "Strongest voice" else main,
+                "blend_tone": self.tone_var.get(), "blend_accent": self.accent_var.get()}
+
+    def update_blend(self):
+        parts = self.blend_parts()
         total = sum(p["weight"] for p in parts) or 1
         chosen = {p["voice"]: p["weight"] for p in parts}
         for v, (_, _, lbl) in self.rows.items():
             lbl.configure(text=f"{round(chosen[v] / total * 100)}%" if v in chosen else "")
+        names = ["Strongest voice"] + [p["voice"] for p in parts]
+        self.main_menu.configure(values=names)
+        if self.main_var.get() not in names:
+            self.main_var.set("Strongest voice")
 
-    def set_status(self, msg, color=MUTED):
-        self.status.configure(text=msg, text_color=color)
+    def even_out(self):
+        for on, w, _ in self.rows.values():
+            if on.get():
+                w.set(50)
+        self.update_blend()
 
-    def preview(self):
-        parts = self.parts()
+    def surprise(self):
+        import random
+
+        names = list(self.rows)
+        if len(names) < 2:
+            return
+        pick = set(random.sample(names, random.randint(2, min(3, len(names)))))
+        for v, (on, w, _) in self.rows.items():
+            on.set(v in pick)
+            w.set(random.randint(20, 100) if v in pick else 50)
+        self.update_blend()
+
+    def clear_blend(self):
+        for on, w, _ in self.rows.values():
+            on.set(False)
+            w.set(50)
+        self.main_var.set("Strongest voice")
+        self.tone_var.set(True)
+        self.accent_var.set(True)
+        self.update_blend()
+
+    def load_merged(self, name):
+        if name == "—":
+            return
+        parts = {p["voice"]: p["weight"] for p in (Engine.merge_parts(name) or [])}
+        missing = [v for v in parts if v not in self.rows]
+        for v, (on, w, _) in self.rows.items():
+            on.set(v in parts)
+            w.set(round(parts.get(v, 0.5) * 100) if v in parts else 50)
+        opts = Engine.merge_options(name)
+        self.tone_var.set(opts["blend_tone"])
+        self.accent_var.set(opts["blend_accent"])
+        self.update_blend()
+        self.main_var.set(opts["main"] if opts["main"] in parts else "Strongest voice")
+        ui = self.blend_ui
+        ui["name"].delete(0, "end")
+        ui["name"].insert(0, name)
+        self._say(ui, f"Loaded “{name}”. Change it and save under the same name to update it." +
+                  (f"\nMissing voices (deleted?): {', '.join(missing)}" if missing else ""),
+                  WARN_TEXT if missing else MUTED)
+
+    def hear(self, voice):
+        def done(ok, res):
+            if ok:
+                self.last_preview = res
+                play_wav(res)
+            else:
+                messagebox.showerror("Mynah", res)
+        if not self._bg(lambda: self.app.engine.say(voice, f"Hi! This is {voice}.", "Normal"), done,
+                        f"Saying hi as {voice}…"):
+            messagebox.showinfo("Mynah", "Mynah is busy — try again in a moment.")
+
+    def blend_preview(self):
+        ui = self.blend_ui
+        parts = self.blend_parts()
         if len(parts) < 2:
-            self.set_status("Tick at least two voices.", WARN_TEXT)
-            return
-        if self.app.busy:
-            self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
-            return
-        self.preview_btn.configure(state="disabled", text="Making…")
-        self.set_status("Making a preview…")
-        self.app.preview_merge(parts, self.test.get().strip() or "Hello there!", self)
+            return self._say(ui, "Tick at least two voices.", WARN_TEXT)
+        opts = self.blend_options()
+        if not opts["blend_tone"] and not opts["blend_accent"]:
+            return self._say(ui, "Tick at least one of the two Blend options.", WARN_TEXT)
 
-    def preview_done(self, ok, msg):
-        try:
-            self.preview_btn.configure(state="normal", text="▶  Preview")
-            self.set_status(msg, OK_TEXT if ok else ERR_TEXT)
-        except tk.TclError:
-            pass  # dialog was closed
+        def done(ok, res):
+            ui["preview"].configure(state="normal", text="▶  Preview")
+            if ok:
+                self.last_preview = res
+                play_wav(res)
+                self._say(ui, "▶ Playing. Adjust the sliders or options and try again, or save it.", OK_TEXT)
+            else:
+                self._say(ui, f"❌ {res}", ERR_TEXT)
+        text, style = self._test_text(ui), ui["style"].get()
+        if self._bg(lambda: self.app.engine.preview_merge(parts, text, style, opts), done,
+                    "Previewing the merged voice…"):
+            ui["preview"].configure(state="disabled", text="Making…")
+            self._say(ui, "Making a preview…")
+        else:
+            self._say(ui, "Mynah is busy — try again in a moment.", WARN_TEXT)
 
-    def save(self):
+    def blend_save(self):
+        ui = self.blend_ui
         try:
-            name, mix = self.app.engine.save_merged_voice(self.name.get(), self.parts())
+            name, mix = self.app.engine.save_merged_voice(ui["name"].get(), self.blend_parts(),
+                                                          self.blend_options())
         except ValueError as e:
-            self.set_status(str(e), ERR_TEXT)
-            return
+            return self._say(ui, str(e), ERR_TEXT)
         self.app.refresh_voices(select=name)
+        self._update_saved_menus()
+        self._say(ui, f"💾 Saved “{name}” ({mix}). It's picked in step 1 — press Back to use it.", OK_TEXT)
         self.app.set_status(f"🧬 Saved merged voice “{name}” ({mix}).", OK_TEXT)
-        self.destroy()
+
+    # ============================================================ combine tab
+    def _build_combine(self, tab):
+        left, right = self._columns(tab)
+        b = self.app.card(left, "1", "Sources",
+                          "Add videos, recordings or saved voices. Mynah takes the cleanest bits of each and "
+                          "joins them into ONE voice. The slider sets how much comes from each source.",
+                          expand=True, wrap=480)
+        self.src_box = ctk.CTkScrollableFrame(b, fg_color=SOFT, corner_radius=12, height=150)
+        self.src_box.pack(fill="both", expand=True)
+        self.src_empty = self._label(self.src_box, "Drop audio or video files here, or use the buttons below.",
+                                     muted=False)
+        self.src_empty.pack(pady=30, padx=10)
+        row = ctk.CTkFrame(b, fg_color="transparent")
+        row.pack(fill="x", pady=(10, 0))
+        self.app.soft_button(row, "📁  Add files", self.add_files, width=120).pack(side="left")
+        self.add_voice_var = tk.StringVar(value="＋ Add a saved voice")
+        self.add_voice_menu = self._menu(row, self.add_voice_var, ["＋ Add a saved voice"],
+                                         command=self.add_saved_voice, width=200)
+        self.add_voice_menu.pack(side="left", padx=8)
+
+        opt = ctk.CTkFrame(b, fg_color="transparent")
+        opt.pack(fill="x", pady=(12, 0))
+        self.len_var = tk.DoubleVar(value=18)
+        self.len_lbl = self._label(opt, "", muted=False, width=150)
+        self.len_lbl.pack(side="left")
+        ctk.CTkSlider(opt, from_=8, to=20, number_of_steps=12, variable=self.len_var,
+                      command=lambda _v: self._len_text()).pack(side="left", fill="x", expand=True, padx=8)
+        self._len_text()
+        self.skip_other_var = tk.BooleanVar(value=True)
+        self.skip_music_var = tk.BooleanVar(value=True)
+        self.combine_clean_var = tk.BooleanVar(value=True)
+        for text, var in (("Skip parts that sound like someone else", self.skip_other_var),
+                          ("Skip parts that sound like music", self.skip_music_var),
+                          ("🧹  Clean up background noise", self.combine_clean_var)):
+            ctk.CTkCheckBox(b, text=text, variable=var, font=self.f["body"],
+                            text_color=TEXT).pack(anchor="w", pady=2)
+        self.find_btn = self.app.main_button(b, "🔍  Find clean parts", self.find_parts, width=190)
+        self.find_btn.pack(anchor="w", pady=(10, 0))
+
+        p = self.app.card(right, "2", "Clean parts",
+                          "Ticked parts go into the voice, top to bottom. The first few count most, so put "
+                          "the best ones on top. Click ▶ to listen.", expand=True, wrap=480)
+        self.piece_box = ctk.CTkScrollableFrame(p, fg_color=SOFT, corner_radius=12, height=170)
+        self.piece_box.pack(fill="both", expand=True)
+        self._label(self.piece_box, "Add sources, then click “Find clean parts”.", muted=False).pack(pady=30)
+        self.total_lbl = self._label(p, "")
+        self.total_lbl.pack(fill="x", pady=(6, 6))
+        self.combine_ui = self._try_and_save(p, "Hi there! This is my new voice, made from the best bits.",
+                                             self.combine_preview, self.combine_save, "e.g. Narrator")
+
+    def _len_text(self):
+        self.len_lbl.configure(text=f"Voice sample: {int(self.len_var.get())} s")
+
+    # ---- sources
+    def add_sources(self, paths):
+        known = {str(Path(s["path"])) for s in self.sources}
+        added = 0
+        for pth in paths:
+            pth = Path(pth)
+            if pth.suffix.lower() not in VOICE_SOURCE_TYPES or str(pth) in known:
+                continue
+            self.sources.append({"path": str(pth), "weight": tk.DoubleVar(value=50), "title": pth.name})
+            known.add(str(pth))
+            added += 1
+        self._fill_sources()
+        if added:
+            self._say(self.combine_ui, f"Added {added} source{'s' if added != 1 else ''}. "
+                                       "Click “Find clean parts” when you're ready.")
+
+    def add_files(self):
+        files = filedialog.askopenfilenames(
+            title="Pick audio or video files",
+            filetypes=[("Audio & video files", " ".join(f"*{t}" for t in VOICE_SOURCE_TYPES)),
+                       ("All files", "*.*")])
+        if files:
+            self.add_sources(files)
+
+    def add_saved_voice(self, name):
+        self.add_voice_var.set("＋ Add a saved voice")
+        if name.startswith("＋"):
+            return
+        files = Engine.voice_source_files(name)
+        known = {s["path"] for s in self.sources}
+        for k, fp in enumerate(files):
+            if str(fp) in known:
+                continue
+            title = name if len(files) == 1 else f"{name} ({k + 1})"
+            self.sources.append({"path": str(fp), "weight": tk.DoubleVar(value=50), "title": f"🎙 {title}"})
+        self._fill_sources()
+
+    def remove_source(self, i):
+        del self.sources[i]
+        self.pieces, self.piece_vars = [], []
+        self._fill_sources()
+        self._fill_pieces()
+
+    def _fill_sources(self):
+        for w in self.src_box.winfo_children():
+            w.destroy()
+        if not self.sources:
+            self._label(self.src_box, "Drop audio or video files here, or use the buttons below.",
+                        muted=False).pack(pady=30, padx=10)
+            return
+        self.src_pcts = []
+        for i, src in enumerate(self.sources):
+            row = ctk.CTkFrame(self.src_box, fg_color=ROW_BG, corner_radius=10)
+            row.pack(fill="x", padx=4, pady=3)
+            title = src["title"] if len(src["title"]) <= 26 else src["title"][:24] + "…"
+            ctk.CTkLabel(row, text=title, width=180, anchor="w", font=self.f["body"],
+                         text_color=TEXT).pack(side="left", padx=10, pady=8)
+            ctk.CTkButton(row, text="✕", width=30, height=28, fg_color="transparent", hover_color=SOFT_HOVER,
+                          text_color=MUTED, command=lambda i=i: self.remove_source(i)).pack(side="right", padx=6)
+            pct = ctk.CTkLabel(row, text="", width=44, font=self.f["small"], text_color=MUTED)
+            pct.pack(side="right")
+            ctk.CTkSlider(row, from_=0, to=100, number_of_steps=100, variable=src["weight"],
+                          command=lambda _v: self._source_pcts()).pack(side="right", fill="x", expand=True, padx=6)
+            self.src_pcts.append(pct)
+        self._source_pcts()
+
+    def _source_pcts(self):
+        total = sum(s["weight"].get() for s in self.sources) or 1
+        for s, lbl in zip(self.sources, self.src_pcts):
+            lbl.configure(text=f"{round(s['weight'].get() / total * 100)}%")
+
+    # ---- parts
+    def find_parts(self):
+        ui = self.combine_ui
+        if not self.sources:
+            return self._say(ui, "Add at least one source first.", WARN_TEXT)
+        if sum(s["weight"].get() for s in self.sources) <= 0:
+            return self._say(ui, "Move at least one source slider above zero.", WARN_TEXT)
+        srcs = [{"path": s["path"], "weight": s["weight"].get(), "title": s["title"].replace("🎙 ", "")}
+                for s in self.sources]
+        target, other, music = float(self.len_var.get()), self.skip_other_var.get(), self.skip_music_var.get()
+        def say(m):  # progress from the worker thread, shown on this screen
+            self.app.events.put(("call", lambda: self._say(ui, m)))
+
+        def done(ok, res):
+            self.find_btn.configure(state="normal", text="🔍  Find clean parts")
+            if not ok:
+                return self._say(ui, f"❌ {res}", ERR_TEXT)
+            self.pieces, notes = res
+            self._fill_pieces()
+            extra = f" ({'; '.join(notes)})" if notes else ""
+            self._say(ui, f"Found {len(self.pieces)} parts{extra}. The best ones are ticked. "
+                          "Listen, untick any you don't like, then Preview.", OK_TEXT)
+        if self._bg(lambda: self.app.engine.analyze_sources(srcs, target, other, music, say), done,
+                    "Finding clean parts…"):
+            self.find_btn.configure(state="disabled", text="Working…")
+        else:
+            self._say(ui, "Mynah is busy — try again in a moment.", WARN_TEXT)
+
+    def _fill_pieces(self):
+        for w in self.piece_box.winfo_children():
+            w.destroy()
+        self.piece_vars = []
+        if not self.pieces:
+            self._label(self.piece_box, "Add sources, then click “Find clean parts”.", muted=False).pack(pady=30)
+            self._update_total()
+            return
+        spare = 0
+        for i, pc in enumerate(self.pieces):
+            var = tk.BooleanVar(value=pc["use"])
+            self.piece_vars.append(var)
+            if not pc["use"]:
+                spare += 1
+                if spare > self.MAX_SHOWN_UNUSED:
+                    continue
+            row = ctk.CTkFrame(self.piece_box, fg_color=ROW_ACTIVE if pc["use"] else ROW_BG, corner_radius=8)
+            row.pack(fill="x", padx=4, pady=2)
+            name = pc["name"] if len(pc["name"]) <= 18 else pc["name"][:16] + "…"
+            label = f"{name}  {fmt_time(pc['s'])}–{fmt_time(pc['e'])}  ({pc['e'] - pc['s']:.1f} s)"
+            ctk.CTkCheckBox(row, text=label, variable=var, font=self.f["small"], text_color=TEXT,
+                            command=lambda i=i, r=row: self._toggle_piece(i, r)).pack(side="left", padx=8, pady=5)
+            for txt, cmd in (("↓", lambda i=i: self.move_piece(i, 1)), ("↑", lambda i=i: self.move_piece(i, -1)),
+                             ("▶", lambda i=i: self.play_piece(i))):
+                ctk.CTkButton(row, text=txt, width=28, height=26, fg_color=SOFT, hover_color=SOFT_HOVER,
+                              text_color=TEXT, font=self.f["small"], command=cmd).pack(side="right", padx=2)
+            if pc["why"]:
+                ctk.CTkLabel(row, text=pc["why"], font=self.f["small"], text_color=WARN_TEXT).pack(side="right",
+                                                                                                    padx=6)
+        if spare > self.MAX_SHOWN_UNUSED:
+            self._label(self.piece_box, f"…and {spare - self.MAX_SHOWN_UNUSED} more spare parts (lower quality).").pack(
+                pady=6)
+        self._update_total()
+
+    def _toggle_piece(self, i, row):
+        self.pieces[i]["use"] = self.piece_vars[i].get()
+        row.configure(fg_color=ROW_ACTIVE if self.pieces[i]["use"] else ROW_BG)
+        self._update_total()
+
+    def move_piece(self, i, d):
+        j = i + d
+        if 0 <= j < len(self.pieces):
+            self.pieces[i], self.pieces[j] = self.pieces[j], self.pieces[i]
+            self._fill_pieces()
+
+    def play_piece(self, i):
+        import soundfile as sf
+
+        path = TEMP_DIR / "piece.wav"
+        sf.write(path, self.app.engine.piece_audio(self.pieces[i]), 24000)
+        play_wav(path)
+
+    def _update_total(self):
+        use = [pc for pc in self.pieces if pc["use"]]
+        secs = sum(pc["e"] - pc["s"] for pc in use) + 0.25 * len(use)
+        srcs = len({pc["src"] for pc in use})
+        if not use:
+            self.total_lbl.configure(text="", text_color=MUTED)
+            return
+        msg = f"Using {min(secs, 20):.1f} s from {len(use)} part{'s' if len(use) != 1 else ''} " \
+              f"({srcs} source{'s' if srcs != 1 else ''})."
+        if secs > 21:
+            msg += " Only the first 20 s are kept."
+        elif secs < 8:
+            msg += " Aim for 10–20 s: tick a few more."
+        self.total_lbl.configure(text=msg, text_color=WARN_TEXT if secs < 8 or secs > 21 else MUTED)
+
+    def combine_preview(self):
+        ui = self.combine_ui
+        if not any(pc["use"] for pc in self.pieces):
+            return self._say(ui, "Find clean parts first, and keep at least one ticked.", WARN_TEXT)
+        pieces = [dict(pc) for pc in self.pieces]
+        clean, text, style = self.combine_clean_var.get(), self._test_text(ui), ui["style"].get()
+        eng = self.app.engine
+
+        def done(ok, res):
+            ui["preview"].configure(state="normal", text="▶  Preview")
+            if ok:
+                self.last_preview = res
+                play_wav(res)
+                self._say(ui, "▶ Playing. Change the ticked parts or their order and try again, or save it.",
+                          OK_TEXT)
+            else:
+                self._say(ui, f"❌ {res}", ERR_TEXT)
+        if self._bg(lambda: eng.preview_reference(eng.build_reference(pieces, clean), text, style), done,
+                    "Previewing the combined voice…"):
+            ui["preview"].configure(state="disabled", text="Making…")
+            self._say(ui, "Making a preview…")
+        else:
+            self._say(ui, "Mynah is busy — try again in a moment.", WARN_TEXT)
+
+    def combine_save(self):
+        ui = self.combine_ui
+        name = ui["name"].get()
+        if Engine.clean_name(name) in Engine.list_voices() and not messagebox.askyesno(
+                "Mynah", f"Replace the voice “{Engine.clean_name(name)}”?"):
+            return
+        pieces = [dict(pc) for pc in self.pieces]
+        srcs = [{"path": s["path"]} for s in self.sources]
+        clean = self.combine_clean_var.get()
+
+        def done(ok, res):
+            if not ok:
+                return self._say(ui, f"❌ {res}", ERR_TEXT)
+            vname, secs = res
+            self.app.refresh_voices(select=vname)
+            self._update_saved_menus()
+            self._fill_voice_rows()
+            self._say(ui, f"💾 Saved “{vname}” ({secs:.0f} s). It's picked in step 1 — press Back to use it.",
+                      OK_TEXT)
+            self.app.set_status(f"✅ Saved voice “{vname}”, made from the best parts of your sources.", OK_TEXT)
+        if not self._bg(lambda: self.app.engine.save_combined_voice(name, pieces, srcs, clean), done,
+                        "Saving the voice…"):
+            self._say(ui, "Mynah is busy — try again in a moment.", WARN_TEXT)
+
+
+def fmt_time(sec):
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
 
 
 class PronunciationDialog(ctk.CTkToplevel):
@@ -525,6 +1004,8 @@ class MainWindow(*_BASE):
         self._build_header()
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+        self.body = body
+        self.merge_screen = None
         body.grid_columnconfigure(0, weight=3, uniform="col")
         body.grid_columnconfigure(1, weight=2, uniform="col")
         body.grid_rowconfigure(0, weight=1)
@@ -556,7 +1037,7 @@ class MainWindow(*_BASE):
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     # ============================================================ layout helpers
-    def card(self, parent, icon, title, hint=None, expand=False):
+    def card(self, parent, icon, title, hint=None, expand=False, wrap=560):
         outer = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=16, border_width=1, border_color=CARD_BORDER)
         outer.pack(fill="both" if expand else "x", expand=expand, pady=6)
         head = ctk.CTkFrame(outer, fg_color="transparent")
@@ -567,7 +1048,7 @@ class MainWindow(*_BASE):
         ctk.CTkLabel(head, text=title, font=self.fonts["h2"], text_color=TEXT).pack(side="left", padx=10)
         if hint:
             ctk.CTkLabel(outer, text=hint, font=self.fonts["small"], text_color=MUTED, justify="left",
-                         anchor="w", wraplength=560).pack(fill="x", padx=18, pady=(4, 0))
+                         anchor="w", wraplength=wrap).pack(fill="x", padx=18, pady=(4, 0))
         body = ctk.CTkFrame(outer, fg_color="transparent")
         body.pack(fill="both", expand=expand, padx=18, pady=(10, 16))
         return body
@@ -627,7 +1108,7 @@ class MainWindow(*_BASE):
         self.drop_zone = ctk.CTkFrame(b, fg_color=DROP_BG, border_color=DROP_BORDER, border_width=2,
                                       corner_radius=14)
         self.drop_zone.pack(fill="x", pady=(12, 0))
-        self.drop_title = ctk.CTkLabel(self.drop_zone, text="🎵  Drop audio files here to make a new voice",
+        self.drop_title = ctk.CTkLabel(self.drop_zone, text="🎵  Drop audio or video files here to make a new voice",
                                        font=self.fonts["h2"], text_color=TEXT)
         self.drop_title.pack(pady=(14, 2))
         self.drop_sub = ctk.CTkLabel(self.drop_zone, text="One person talking · 10–20 seconds is perfect · "
@@ -791,7 +1272,7 @@ class MainWindow(*_BASE):
 
     def on_drag_leave(self, event):
         self.drop_zone.configure(fg_color=DROP_BG, border_color=DROP_BORDER)
-        self.drop_title.configure(text="🎵  Drop audio files here to make a new voice")
+        self.drop_title.configure(text="🎵  Drop audio or video files here to make a new voice")
         return event.action
 
     def on_drop(self, event):
@@ -801,7 +1282,13 @@ class MainWindow(*_BASE):
             return event.action  # same drop reported by a parent widget too
         self._last_drop = (now, event.data)
         paths = [Path(p) for p in split_drop(self, event.data)]
-        audio = [str(p) for p in paths if p.suffix.lower() in AUDIO_TYPES]
+        if self.merge_open():  # merge screen: files become sources to combine
+            media = [str(p) for p in paths if p.suffix.lower() in VOICE_SOURCE_TYPES]
+            if media:
+                self.merge_screen.show_tab("Combine clean parts")
+                self.merge_screen.add_sources(media)
+            return event.action
+        audio = [str(p) for p in paths if p.suffix.lower() in VOICE_SOURCE_TYPES]
         texts = [p for p in paths if p.suffix.lower() in TEXT_TYPES]
         if audio:
             if self.busy:
@@ -820,7 +1307,7 @@ class MainWindow(*_BASE):
             self.text.insert("1.0", re.sub(r"\n{3,}", "\n\n", content).strip())
             self.set_status(f"📄 Loaded text from {texts[0].name}", OK_TEXT)
         else:
-            messagebox.showinfo("Mynah", "Drop audio files (wav, mp3, m4a…) to make a voice, "
+            messagebox.showinfo("Mynah", "Drop audio or video files (wav, mp3, m4a, mp4, mov, mkv…) to make a voice, "
                                          "or a .txt file to load text.")
         return event.action
 
@@ -1051,35 +1538,34 @@ class MainWindow(*_BASE):
     def open_pronunciations(self):
         PronunciationDialog(self)
 
-    def open_merge(self):
-        if self.engine.engine_name == "Qwen3-TTS":
-            messagebox.showinfo("Merge voices", "Merging works with the Chatterbox engines. You can still make "
-                                                "merged voices here, but to preview them switch the engine to "
-                                                "Chatterbox or Chatterbox Turbo.")
-        MergeDialog(self)
+    def merge_open(self):
+        return self.merge_screen is not None and self.merge_screen.winfo_ismapped()
 
-    def preview_merge(self, parts, text, dialog):
-        self.set_busy(True, "Previewing the merged voice…")
-        self.start_spinner()
+    def open_merge(self, tab=None):
+        if self.merge_screen is None:
+            self.merge_screen = MergeScreen(self)
+            if self.dnd:
+                for w in (self.merge_screen, self.merge_screen.src_box, self.merge_screen.voice_box):
+                    try:
+                        w.drop_target_register(DND_FILES)
+                        w.dnd_bind("<<Drop>>", self.on_drop)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[dnd] couldn't register {w}: {e}")
+        self.merge_screen.refresh()
+        if tab:
+            self.merge_screen.show_tab(tab)
+        self.body.pack_forget()
+        self.merge_screen.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+        self.bind("<Escape>", lambda _e: self.close_merge())
 
-        def work():
-            try:
-                path = self.engine.preview_merge(parts, text, self.style_var.get())
-                self.events.put(("merge_preview", (dialog, True, path)))
-            except Exception as e:  # noqa: BLE001
-                traceback.print_exc()
-                self.events.put(("merge_preview", (dialog, False, str(e))))
-        threading.Thread(target=work, daemon=True).start()
+    def close_merge(self):
+        if self.merge_screen is not None:
+            self.merge_screen.pack_forget()
+        self.unbind("<Escape>")
+        self.body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
 
-    def on_merge_preview(self, data):
-        dialog, ok, result = data
-        self.stop_spinner()
-        self.set_busy(False, "")
-        if ok:
-            play_wav(result)
-            dialog.preview_done(True, "▶ Playing the preview. Adjust the sliders and try again, or save it.")
-        else:
-            dialog.preview_done(False, f"❌ {result}")
+    def on_call(self, fn):
+        fn()
 
     def say_test(self, text):
         v = self.current_voice()
@@ -1124,8 +1610,10 @@ class MainWindow(*_BASE):
     # ============================================================ voices
     def new_voice(self):
         files = filedialog.askopenfilenames(
-            title="Pick audio files of ONE person talking",
-            filetypes=[("Audio files", " ".join(f"*{t}" for t in AUDIO_TYPES)), ("All files", "*.*")])
+            title="Pick audio or video files of ONE person talking",
+            filetypes=[("Audio & video files", " ".join(f"*{t}" for t in VOICE_SOURCE_TYPES)),
+                       ("Audio files", " ".join(f"*{t}" for t in AUDIO_TYPES)),
+                       ("Video files", " ".join(f"*{t}" for t in VIDEO_TYPES)), ("All files", "*.*")])
         if files:
             self._name_and_make(list(files), Path(files[0]).stem.replace("_", " ")[:30])
 
@@ -1179,7 +1667,7 @@ class MainWindow(*_BASE):
         elif v:
             play_wav(Engine.reference_path(v))
         else:
-            messagebox.showinfo("Mynah", "Make a voice first — drop audio files in step 1, or Record.")
+            messagebox.showinfo("Mynah", "Make a voice first — drop audio or video files in step 1, or Record.")
 
     def delete_voice(self):
         v = self.current_voice()
@@ -1219,7 +1707,7 @@ class MainWindow(*_BASE):
         voice = self.current_voice()
         text = self.text.get("1.0", "end").strip()
         if not voice:
-            messagebox.showinfo("Mynah", "Step 1 first: drop some audio files of a voice, or click Record.")
+            messagebox.showinfo("Mynah", "Step 1 first: drop some audio or video files of a voice, or click Record.")
             return
         if not text:
             messagebox.showinfo("Mynah", "Step 2 first: type something for the voice to say.")
