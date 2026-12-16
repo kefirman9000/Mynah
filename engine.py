@@ -905,86 +905,220 @@ class Engine:
                 out.append((s, e))
         return out
 
-    def convert_media(self, src, voice, out_kind="video", fmt="MP3", clean=False, even_loudness=True,
-                      progress=None, should_stop=None, volume_db=0.0):
-        """Re-voice the speech in `src` (video or audio) as `voice`.
+    VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None}
 
-        Timing is kept: each piece goes back where it was, so videos stay in sync.
-        out_kind: "video" (MP4 with the new sound) or "audio" (fmt MP3/WAV).
-        Returns (output_path, preview_wav_path, notes).
+    def _vc_raw(self, src, voice, clean, start, end, say, stop):
+        """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
+
+        Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
+        raw (new voice, same length and timing, silent outside the converted part), a/b (samples).
         """
         import soundfile as sf
 
         import audiofx
 
-        say = progress or (lambda m: None)
-        stop = should_stop or (lambda: False)
+        say = say or (lambda m: None)
+        stop = stop or (lambda: False)
         src = Path(src)
-        if not self.reference_path(voice).exists():
-            raise ValueError(f"Voice “{voice}” is missing.")
-        is_video = src.suffix.lower() in VIDEO_TYPES
-        out_kind = "video" if (out_kind == "video" and is_video) else "audio"
+        mtime = src.stat().st_mtime if src.exists() else 0
+        key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
+               bool(clean), start, end)
+        cache = getattr(self, "_vc_cache", None)
+        if cache and cache["key"] == key:
+            return cache
         say(f"Reading {src.name}…")
         y, wav, _ = load_voice_source(src, REF_SR, tmp_name="convert_src.wav", max_minutes=None)
         if wav:
             Path(wav).unlink(missing_ok=True)
+        y = y.astype(np.float32)
         if len(y) < REF_SR * 0.3:
             raise ValueError(f"{src.name} has no speech to convert.")
-        orig_lufs = audiofx.measure_lufs(y, REF_SR)  # to match the clip's own level
-        notes = []
+        a = 0 if start is None else max(0, min(len(y), int(start * REF_SR)))
+        b = len(y) if end is None else max(a, min(len(y), int(end * REF_SR)))
+        if b - a < REF_SR * 0.3:
+            raise ValueError("The part to change is too short (or past the end of the clip).")
+        voice_in = y.copy()
         if clean:
             say("Cleaning up background noise…")
-            y = audiofx.clean_noise(y.astype(np.float32), REF_SR)
-            notes.append("background noise cleaned")
-        chunks = self._vc_chunks(y, REF_SR, self.VC_CHUNK)
+            voice_in[a:b] = audiofx.clean_noise(voice_in[a:b], REF_SR)[: b - a]
+        chunks = [(a + s, a + e) for s, e in self._vc_chunks(voice_in[a:b], REF_SR, self.VC_CHUNK)]
         if not chunks:
-            raise ValueError(f"No speech found in {src.name}.")
+            raise ValueError(f"No speech found in {src.name}" + (" in that part." if (a, b) != (0, len(y)) else "."))
 
         with self.lock:
             vc = self._voice_changer(say)
             self._vc_target(vc, voice)
         out_sr = int(getattr(vc, "sr", 24000))
-        ratio = out_sr / REF_SR
-        out = np.zeros(int(len(y) * ratio) + out_sr, dtype=np.float32)
+        if out_sr != REF_SR:  # keep everything at one rate
+            raise RuntimeError(f"Unexpected voice changer rate {out_sr}")
+        raw = np.zeros(len(y), dtype=np.float32)
         piece_in = TEMP_DIR / "convert_piece.wav"
         for k, (s, e) in enumerate(chunks):
             if stop():
                 raise InterruptedError("Stopped.")
             say(f"Changing the voice… part {k + 1} of {len(chunks)} "
-                f"({fmt_secs(s / REF_SR)} of {fmt_secs(len(y) / REF_SR)})")
-            sf.write(piece_in, y[s:e], REF_SR)
+                f"({fmt_secs((s - a) / REF_SR)} of {fmt_secs((b - a) / REF_SR)})")
+            sf.write(piece_in, voice_in[s:e], REF_SR)
             with self.lock:
                 self._vc_target(vc, voice)  # the voice server may have used the model in between
                 res = vc.generate(str(piece_in))
             res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
                              dtype=np.float32).reshape(-1)
-            start, length = int(s * ratio), int((e - s) * ratio)
-            res = res[:length] if len(res) >= length else np.pad(res, (0, length - len(res)))
-            fade = min(int(0.01 * out_sr), len(res) // 4)
+            n = e - s
+            res = res[:n] if len(res) >= n else np.pad(res, (0, n - len(res)))
+            fade = min(int(0.01 * REF_SR), n // 4)
             if fade > 0:
                 res[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
                 res[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
-            out[start:start + length] += res
-        out = out[: int(len(y) * ratio)]
-        # Speech level: -16 LUFS ("even loudness", a comfortable level for talking) or the clip's own
-        # level. A smooth limiter keeps peaks 2 dB under full scale so MP3/AAC can't clip on playback.
-        if even_loudness or orig_lufs is None:
-            target = -16.0
-        else:
-            target = min(orig_lufs, -12.0)
-        say("Setting the volume…")
-        out = audiofx.loudness(out, out_sr, target_lufs=target + float(volume_db), ceiling_db=-2.0)
+            raw[s:e] += res
+        self._vc_cache = {"key": key, "orig": y, "voice_in": voice_in, "raw": raw, "a": a, "b": b,
+                          "src": str(src), "voice": voice}
+        return self._vc_cache
 
-        preview = write_audio(TEMP_DIR / "convert_result.wav", out, out_sr)
+    def _vc_render(self, c, opts, window=None):
+        """The quick part: pitch, tone, strength, effect, enhance and volume on top of the new voice.
+
+        window: (a, b) samples to render only a bit (previews). Returns mono audio at REF_SR.
+        """
+        import audiofx
+
+        o = {**self.VC_DEFAULTS, **(opts or {})}
+        a, b = c["a"], c["b"]
+        if window:
+            a, b = max(a, window[0]), min(b, window[1])
+        sr = REF_SR
+        v = c["raw"][a:b].copy()
+        if abs(o["pitch"]) > 0.01:
+            v = audiofx.speed_pitch(v, sr, 1.0, o["pitch"])[: b - a]
+        if abs(o["tone"]) > 0.01:  # - deeper (more low end, softer highs)  + brighter
+            t = float(o["tone"])
+            v = audiofx.eq(v, sr, [("low", 220, -1.6 * t), ("high", 3200, 1.6 * t)])
+        s = max(0.0, min(1.0, float(o["strength"]) / 100))
+        if s < 0.999:  # mix some of the original voice back in (same timing, so it lines up)
+            orig = c["voice_in"][a:b]
+            lv, lo = audiofx.measure_lufs(v, sr), audiofx.measure_lufs(orig, sr)
+            match = 10 ** ((lv - lo) / 20) if lv is not None and lo is not None else 1.0
+            v = s * v + (1 - s) * orig * match
+        if o["effect"] and o["effect"] != "Natural":
+            v = audiofx.apply_preset(v, sr, o["effect"])[: b - a]
+            v = np.pad(v, (0, max(0, (b - a) - len(v))))
+        if o["enhance"]:
+            import librosa
+
+            v2, sr2, _ = audiofx.enhance(v, sr, self.device or "cpu")
+            v = librosa.resample(np.asarray(v2, dtype=np.float32), orig_sr=sr2, target_sr=sr) if sr2 != sr else v2
+            v = np.pad(np.asarray(v, dtype=np.float32)[: b - a], (0, max(0, (b - a) - len(v))))
+        whole = (c["a"], c["b"]) == (0, len(c["orig"]))
+        # level: -16 LUFS ("even loudness") or the original's own level. When only part of the clip is
+        # changed, always match the original there so it blends with the untouched parts.
+        orig_part = c["orig"][c["a"]:c["b"]]
+        ol = audiofx.measure_lufs(orig_part, sr)
+        target = -16.0 if (o["even"] and whole) or ol is None else min(ol, -12.0)
+        v = audiofx.loudness(np.asarray(v, dtype=np.float32), sr, target_lufs=target + float(o["volume"]),
+                             ceiling_db=-2.0)
+        if window:
+            return v
+        out = c["orig"].copy()
+        if not whole:  # untouched parts keep the original sound; short crossfades at the edges
+            out = audiofx.smooth_limit(out, sr, -2.0)
+            f = int(0.03 * sr)
+            seg = out[a:b].copy()
+            ramp = np.ones(b - a, dtype=np.float32)
+            if a > 0:
+                ramp[:f] = np.linspace(0, 1, min(f, b - a))[: f]
+            if b < len(out):
+                ramp[-f:] = np.minimum(ramp[-f:], np.linspace(1, 0, min(f, b - a)))
+            out[a:b] = v * ramp + seg * (1 - ramp)
+        else:
+            out = v
+        return out.astype(np.float32)
+
+    def convert_media(self, src, voice, opts=None, out_kind="video", fmt="MP3", progress=None,
+                      should_stop=None):
+        """Re-voice the speech in `src` (video or audio) as `voice`, with options (see VC_DEFAULTS).
+
+        Timing is kept: each piece goes back where it was, so videos stay in sync.
+        out_kind: "video" (MP4 with the new sound) or "audio" (fmt MP3/WAV).
+        Returns (output_path, preview_wav_path, notes).
+        """
+        say = progress or (lambda m: None)
+        stop = should_stop or (lambda: False)
+        o = {**self.VC_DEFAULTS, **(opts or {})}
+        src = Path(src)
+        if not self.reference_path(voice).exists():
+            raise ValueError(f"Voice “{voice}” is missing.")
+        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop)
+        say("Adding the finishing touches…")
+        out = self._vc_render(c, o)
+        return self._vc_save(c, out, out_kind, fmt, say)
+
+    def _vc_save(self, c, out, out_kind, fmt, say=None):
+        say = say or (lambda m: None)
+        src, voice = Path(c["src"]), c["voice"]
+        out_kind = "video" if (out_kind == "video" and src.suffix.lower() in VIDEO_TYPES) else "audio"
+        preview = write_audio(TEMP_DIR / "convert_result.wav", out, REF_SR)
         base = re.sub(r'[<>:"/\\|?*]+', "_", f"{src.stem} - {voice}")
+        notes = []
+        if (c["a"], c["b"]) != (0, len(c["orig"])):
+            notes.append(f"changed {fmt_secs(c['a'] / REF_SR)}–{fmt_secs(c['b'] / REF_SR)}")
         if out_kind == "audio":
             dest = unique_path(OUTPUT_DIR / f"{base}{'.mp3' if fmt.upper() == 'MP3' else '.wav'}")
-            write_audio(dest, out, out_sr)
+            write_audio(dest, out, REF_SR)
             return dest, preview, notes
         say("Putting the new voice into the video…")
         dest = unique_path(OUTPUT_DIR / f"{base}.mp4")
         mux_audio(src, preview, dest)
         return dest, preview, notes
+
+    def reapply_convert(self, opts, out_kind="video", fmt="MP3", replace=None):
+        """Apply new pitch/tone/effect/volume… to the last conversion without converting again.
+
+        Only for options that don't need converting again (not clean-up or the part to change).
+        replace: the previous output file to overwrite (so retries don't pile up).
+        """
+        c = getattr(self, "_vc_cache", None)
+        if not c:
+            raise ValueError("Convert a clip first.")
+        o = {**self.VC_DEFAULTS, **(opts or {})}
+        if bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8]:
+            raise ValueError("Clean-up and the part to change need a new CONVERT.")
+        out = self._vc_render(c, o)
+        if replace and Path(replace).exists():
+            Path(replace).unlink(missing_ok=True)
+        return self._vc_save(c, out, out_kind, fmt)
+
+    def preview_convert(self, src, voice, opts=None, seconds=10.0, progress=None, should_stop=None):
+        """Convert just a few seconds (from the start of the part to change) to try settings."""
+        o = {**self.VC_DEFAULTS, **(opts or {})}
+        say = progress or (lambda m: None)
+        src = str(Path(src))
+        mtime = Path(src).stat().st_mtime if Path(src).exists() else 0
+
+        def fits(c, partial):
+            if not c or c["src"] != src or c["voice"] != voice or c["key"][1] != mtime:
+                return False
+            if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
+                return False
+            return c["key"][5] == bool(o["clean"]) and (partial or c["key"][6:8] == (o["start"], o["end"]))
+        c = getattr(self, "_vc_cache", None)
+        if not fits(c, False):
+            c = getattr(self, "_vc_preview_cache", None)
+            if not fits(c, True) or c["key"][6] != (o["start"] or 0.0):
+                start = o["start"] or 0.0
+                # convert a little more than needed (talking may start a bit in)
+                end = start + seconds + 20
+                if o["end"] is not None:
+                    end = min(o["end"], end)
+                full = getattr(self, "_vc_cache", None)
+                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop)
+                self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
+                self._vc_preview_cache = c
+        nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)
+        first = c["a"] + (int(nz[0]) if len(nz) else 0)
+        win = (max(c["a"], first - int(0.2 * REF_SR)), first + int(seconds * REF_SR))
+        v = self._vc_render(c, o, window=win)
+        return write_audio(TEMP_DIR / "convert_preview.wav", v, REF_SR)
 
     # ---- preparing voices for Chatterbox / Turbo
     def _ref_for_model(self, voice):

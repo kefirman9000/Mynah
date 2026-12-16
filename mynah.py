@@ -884,38 +884,49 @@ class ConvertScreen(ctk.CTkFrame):
 
         # ---- 1. the clip
         b = app.card(left, "1", "Video or audio clip",
-                     "Clear speech works best. The words, timing and feeling stay the same; only the voice "
-                     "changes. Background music and sound effects don't carry over.", wrap=480, expand=True)
+                     "Clear speech works best. The words and timing stay the same; only the voice changes.",
+                     wrap=480)
         self.drop = ctk.CTkFrame(b, fg_color=DROP_BG, border_color=DROP_BORDER, border_width=2, corner_radius=14)
         self.drop.pack(fill="x")
         self.drop_title = ctk.CTkLabel(self.drop, text="🎬  Drop a video or audio clip here" if app.dnd
                                        else "🎬  Pick a video or audio clip", font=f["h2"], text_color=TEXT)
-        self.drop_title.pack(pady=(16, 2))
-        self.drop_sub = ctk.CTkLabel(self.drop, text="mp4, mov, mkv, webm… or wav, mp3, m4a…", font=f["small"],
-                                     text_color=MUTED)
-        self.drop_sub.pack()
-        app.main_button(self.drop, "📁  Browse", self.browse, width=130).pack(pady=(10, 16))
+        self.drop_title.pack(side="left", padx=16, pady=14)
+        self.drop_sub = self.drop_title  # (kept for drag & drop registration)
+        app.main_button(self.drop, "📁  Browse", self.browse, width=110).pack(side="right", padx=12)
         self.file_lbl = ctk.CTkLabel(b, text="No clip picked yet.", font=f["body"], text_color=MUTED, anchor="w",
                                      justify="left", wraplength=480)
-        self.file_lbl.pack(fill="x", pady=(10, 4))
+        self.file_lbl.pack(fill="x", pady=(8, 0))
+
+        # ---- 2. knobs
+        k = app.card(left, "2", "Knobs",
+                     "Play with these, then ▶ Try it to hear a few seconds. After CONVERT, 🔄 Apply updates "
+                     "the saved file in a second, without converting again.", wrap=480, expand=True)
+        self.knobs = {}
+        self._knob(k, "pitch", "🎚  Pitch", -12, 12, 24, 0, lambda v: f"{v:+.0f}" if round(v) else "0")
+        self._knob(k, "tone", "🌗  Tone", -5, 5, 20, 0,
+                   lambda v: "deeper" if v < -0.2 else ("brighter" if v > 0.2 else "even"))
+        self._knob(k, "strength", "🎭  Voice strength", 0, 100, 20, 100, lambda v: f"{v:.0f}%")
+        self._knob(k, "volume", "🔊  Volume", -12, 6, 18, 0, lambda v: f"{v:+.0f} dB" if round(v) else "0 dB")
+        erow = ctk.CTkFrame(k, fg_color="transparent")
+        erow.pack(fill="x", pady=(6, 2))
+        ctk.CTkLabel(erow, text="✨  Effect", width=140, anchor="w", font=f["body"], text_color=TEXT).pack(side="left")
+        self.effect_var = tk.StringVar(value="Natural")
+        ctk.CTkOptionMenu(erow, variable=self.effect_var, values=audiofx.PRESETS, width=150, height=30,
+                          font=f["body"], dropdown_font=f["body"], fg_color=SOFT, button_color=SOFT_HOVER,
+                          button_hover_color=DROP_BORDER, text_color=TEXT).pack(side="left")
+        self.enhance_var = tk.BooleanVar(value=False)
+        ctk.CTkCheckBox(erow, text="Enhance", variable=self.enhance_var, font=f["body"],
+                        text_color=TEXT).pack(side="left", padx=14)
         self.clean_var = tk.BooleanVar(value=False)
         self.loud_var = tk.BooleanVar(value=True)
-        ctk.CTkCheckBox(b, text="🧹  Clean up background noise first (for noisy clips)", variable=self.clean_var,
+        ctk.CTkCheckBox(k, text="📏  Even loudness (off = same level as the clip)", variable=self.loud_var,
                         font=f["body"], text_color=TEXT).pack(anchor="w", pady=(8, 2))
-        ctk.CTkCheckBox(b, text="📏  Even loudness (off = same level as the clip)", variable=self.loud_var,
-                        font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
-        vrow = ctk.CTkFrame(b, fg_color="transparent")
-        vrow.pack(fill="x", pady=(10, 0))
-        ctk.CTkLabel(vrow, text="🔊  Volume", font=f["body"], text_color=TEXT).pack(side="left")
-        self.vol_var = tk.DoubleVar(value=0.0)
-        self.vol_lbl = ctk.CTkLabel(vrow, text="0 dB", width=56, font=f["small"], text_color=MUTED)
-        self.vol_lbl.pack(side="right")
-        ctk.CTkSlider(vrow, from_=-12, to=6, number_of_steps=18, variable=self.vol_var,
-                      command=lambda v: self.vol_lbl.configure(text=f"{v:+.0f} dB" if round(v) else "0 dB")
-                      ).pack(side="left", fill="x", expand=True, padx=10)
+        ctk.CTkCheckBox(k, text="🧹  Clean up background noise first (needs a new CONVERT)",
+                        variable=self.clean_var, font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
+        app.soft_button(k, "↺  Reset knobs", self.reset_knobs, width=130).pack(anchor="w", pady=(10, 0))
 
-        # ---- 2. the voice and output
-        r = app.card(right, "2", "New voice", expand=True)
+        # ---- 3. the voice and output
+        r = app.card(right, "3", "New voice", expand=True)
         row = ctk.CTkFrame(r, fg_color="transparent")
         row.pack(fill="x")
         self.voice_var = tk.StringVar()
@@ -938,9 +949,15 @@ class ConvertScreen(ctk.CTkFrame):
                                               font=f["body"], height=32)
         self.fmt_seg.pack(side="left", padx=10)
 
-        self.go_btn = ctk.CTkButton(r, text="🎭   CONVERT", height=54, font=f["speak"], fg_color=ACCENT,
+        grow = ctk.CTkFrame(r, fg_color="transparent")
+        grow.pack(fill="x", pady=(18, 8))
+        self.try_btn = ctk.CTkButton(grow, text="▶  Try it\n(a few seconds)", width=140, height=54,
+                                     font=f["button"], fg_color=GREEN, hover_color=GREEN_HOVER, corner_radius=14,
+                                     command=self.try_it)
+        self.try_btn.pack(side="left", padx=(0, 10))
+        self.go_btn = ctk.CTkButton(grow, text="🎭   CONVERT", height=54, font=f["speak"], fg_color=ACCENT,
                                     hover_color=ACCENT_HOVER, corner_radius=14, command=self.convert)
-        self.go_btn.pack(fill="x", pady=(18, 8))
+        self.go_btn.pack(side="left", fill="x", expand=True)
         self.progress = ctk.CTkProgressBar(r, height=8, corner_radius=4)
         self.progress.set(0)
         self.progress.pack(fill="x")
@@ -949,14 +966,41 @@ class ConvertScreen(ctk.CTkFrame):
         self.status.pack(fill="x", pady=(8, 8))
         res = ctk.CTkFrame(r, fg_color="transparent")
         res.pack(fill="x")
-        self.play_btn = app.soft_button(res, "▶  Play", self.play, width=90)
-        self.open_btn = app.soft_button(res, "🎬  Open video", self.open_result, width=130)
-        self.save_btn = app.soft_button(res, "💾  Save as…", self.save_as, width=120)
-        self.folder_btn = app.soft_button(res, "📂  Open folder", lambda: open_folder(OUTPUT_DIR), width=130)
-        for w in (self.play_btn, self.open_btn, self.save_btn, self.folder_btn):
+        self.apply_btn = app.main_button(res, "🔄  Apply knobs", self.apply_knobs, width=140)
+        self.play_btn = app.soft_button(res, "▶  Play", self.play, width=80)
+        self.open_btn = app.soft_button(res, "🎬  Open video", self.open_result, width=120)
+        self.save_btn = app.soft_button(res, "💾  Save as…", self.save_as, width=110)
+        for w in (self.apply_btn, self.play_btn, self.open_btn, self.save_btn):
             w.pack(side="left", padx=(0, 8))
+        app.soft_button(r, "📂  Open outputs folder", lambda: open_folder(OUTPUT_DIR),
+                        width=180).pack(anchor="w", pady=(8, 0))
         self._show_result_buttons()
         self._out_changed()
+
+    def _knob(self, parent, key, label, lo, hi, steps, default, fmt):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", pady=3)
+        ctk.CTkLabel(row, text=label, width=140, anchor="w", font=self.f["body"], text_color=TEXT).pack(side="left")
+        var = tk.DoubleVar(value=default)
+        val = ctk.CTkLabel(row, text=fmt(default), width=70, anchor="e", font=self.f["small"], text_color=MUTED)
+        val.pack(side="right")
+        ctk.CTkSlider(row, from_=lo, to=hi, number_of_steps=steps, variable=var,
+                      command=lambda v: val.configure(text=fmt(v))).pack(side="left", fill="x", expand=True, padx=8)
+        self.knobs[key] = (var, default, val, fmt)
+
+    def reset_knobs(self):
+        for var, default, val, fmt in self.knobs.values():
+            var.set(default)
+            val.configure(text=fmt(default))
+        self.effect_var.set("Natural")
+        self.enhance_var.set(False)
+        self.loud_var.set(True)
+
+    def opts(self):
+        o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
+        o.update(effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
+                 even=self.loud_var.get())
+        return o
 
     # ------------------------------------------------------------ state
     def refresh(self):
@@ -985,7 +1029,7 @@ class ConvertScreen(ctk.CTkFrame):
 
     def _show_result_buttons(self):
         state = "normal" if self.result else "disabled"
-        for w in (self.play_btn, self.save_btn):
+        for w in (self.apply_btn, self.play_btn, self.save_btn):
             w.configure(state=state)
         is_mp4 = bool(self.result) and Path(self.result[0]).suffix.lower() == ".mp4"
         self.open_btn.configure(state="normal" if is_mp4 else "disabled")
@@ -1035,16 +1079,11 @@ class ConvertScreen(ctk.CTkFrame):
             else:
                 self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
             return
-        if not self.src:
-            return self.set_status("Pick a video or audio clip first (step 1).", WARN_TEXT)
-        if not Path(self.src).exists():
-            return self.set_status("That clip isn't there anymore. Pick it again.", ERR_TEXT)
-        voice = self.voice_var.get()
-        if voice not in Engine.list_voices():
-            return self.set_status("Make a voice first: go Back and drop some audio or video of a voice.",
-                                   WARN_TEXT)
+        voice = self._ready_to_go()
+        if not voice:
+            return
         src, kind = self.src, ("video" if self.out_var.get() == "Video (MP4)" else "audio")
-        fmt, clean, loud, vol = self.fmt_var.get(), self.clean_var.get(), self.loud_var.get(), self.vol_var.get()
+        fmt, opts = self.fmt_var.get(), self.opts()
         self.stop_flag = False
         self._running = True
         eng = self.app.engine
@@ -1063,13 +1102,15 @@ class ConvertScreen(ctk.CTkFrame):
                 return self.set_status("⏹ Stopped." if stopped else f"❌ {res}", WARN_TEXT if stopped else ERR_TEXT)
             out, preview, notes = res
             self.result = (str(out), str(preview))
+            self.result_kind = (kind, fmt)
             self._show_result_buttons()
             extra = f" ({', '.join(notes)})" if notes else ""
-            self.set_status(f"✅ Done! Saved as “{Path(out).name}” in your outputs folder{extra}.", OK_TEXT)
+            self.set_status(f"✅ Done! Saved as “{Path(out).name}” in your outputs folder{extra}. "
+                            "Turn the knobs and press 🔄 Apply knobs to change it.", OK_TEXT)
             self.app.set_status(f"🎭 Voice changed: {Path(out).name}", OK_TEXT)
             play_wav(preview)
-        started = run_job(self.app, lambda: eng.convert_media(src, voice, kind, fmt, clean, loud, say,
-                                                              lambda: self.stop_flag, vol),
+        started = run_job(self.app, lambda: eng.convert_media(src, voice, opts, kind, fmt, say,
+                                                              lambda: self.stop_flag),
                           done, f"Changing the voice in {Path(src).name}…")
         if started:
             self.result = None
@@ -1078,6 +1119,63 @@ class ConvertScreen(ctk.CTkFrame):
             self.progress.configure(mode="indeterminate")
             self.progress.start()
             self.set_status("Starting… (the first time, the voice changer downloads about 1 GB)")
+
+    def _ready_to_go(self):
+        """The picked voice if a clip and voice are ready, else None (with a message)."""
+        if not self.src:
+            return self.set_status("Pick a video or audio clip first (step 1).", WARN_TEXT)
+        if not Path(self.src).exists():
+            return self.set_status("That clip isn't there anymore. Pick it again.", ERR_TEXT)
+        voice = self.voice_var.get()
+        if voice not in Engine.list_voices():
+            return self.set_status("Make a voice first: go Back and drop some audio or video of a voice.",
+                                   WARN_TEXT)
+        return voice
+
+    def try_it(self):
+        if self.app.busy:
+            return self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
+        voice = self._ready_to_go()
+        if not voice:
+            return
+        src, opts, eng = self.src, self.opts(), self.app.engine
+
+        def say(m):
+            self.app.events.put(("call", lambda: self.set_status(m)))
+
+        def done(ok, res):
+            self.try_btn.configure(state="normal")
+            if ok:
+                play_wav(res)
+                self.set_status("▶ Playing a few seconds. Turn the knobs and try again — it's quick now.", OK_TEXT)
+            else:
+                self.set_status(f"❌ {res}", ERR_TEXT)
+        if run_job(self.app, lambda: eng.preview_convert(src, voice, opts, progress=say), done,
+                   "Trying the knobs…"):
+            self.try_btn.configure(state="disabled")
+            self.set_status("Making a few seconds…")
+
+    def apply_knobs(self):
+        if not self.result:
+            return
+        if self.app.busy:
+            return self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
+        kind, fmt = getattr(self, "result_kind", ("video", "MP3"))
+        opts, eng, old = self.opts(), self.app.engine, self.result[0]
+
+        def done(ok, res):
+            self.apply_btn.configure(state="normal")
+            if not ok:
+                return self.set_status(f"❌ {res}", ERR_TEXT)
+            out, preview, _ = res
+            self.result = (str(out), str(preview))
+            self._show_result_buttons()
+            self.set_status(f"✅ Updated “{Path(out).name}”.", OK_TEXT)
+            play_wav(preview)
+        if run_job(self.app, lambda: eng.reapply_convert(opts, kind, fmt, replace=old), done,
+                   "Applying the knobs…"):
+            self.apply_btn.configure(state="disabled")
+            self.set_status("Applying the knobs…")
 
     def play(self):
         if self.result and Path(self.result[1]).exists():

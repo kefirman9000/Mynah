@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.8.0
+- 🎛 Knobs on the voice changer, to play with how it comes out:
+  - **Pitch** (−12 to +12), **Tone** (deeper ↔ brighter), **Voice strength** (lower mixes some of the original voice back in) and **Volume**.
+  - **Effect** (Podcast, Radio, Phone, Megaphone, Deep voice, Big room, Robot) and **Enhance**.
+  - **↺ Reset knobs**.
+- **▶ Try it** plays a few seconds with the current knobs. Only the first try waits for the voice changer; after that each try is quick.
+- **🔄 Apply knobs**: after CONVERT, turn the knobs and apply them to the saved file in about a second, without converting again. It replaces the file instead of making new copies.
+
 ## 1.7.1
 - Fix: the voice changer came out too loud and crackly on loud bits. It used to push everything to YouTube level and squash peaks by bending the waveform, which distorts. Now it:
   - aims for a comfortable speaking level (-16 LUFS) with "Even loudness" on, or matches the clip's own level with it off,

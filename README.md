@@ -56,7 +56,10 @@ All three are licensed for commercial use (Chatterbox: MIT, Qwen3-TTS: Apache 2.
 Click **🎭 Voice changer** (next to Merge) to make the speech in a video or audio clip sound like one of your voices:
 1. Drop a clip on the screen (or click **📁 Browse**). Videos and audio files both work.
 2. Pick the voice, and choose **Video (MP4)** or **Audio only** (MP3 or WAV).
-3. Press **🎭 CONVERT**. The words, timing and feeling stay the same, so a video stays in sync. The result plays when it's done and is saved in your outputs folder.
+3. Turn the **knobs** if you like: **Pitch**, **Tone** (deeper ↔ brighter), **Voice strength** (lower mixes some of the original voice back in), **Volume**, an **Effect** and **Enhance**. **▶ Try it** plays a few seconds so you can hear them.
+4. Press **🎭 CONVERT**. Afterwards you can still turn the knobs and press **🔄 Apply knobs**: the saved file updates in about a second, without converting again.
+
+The words, timing and feeling stay the same, so a video stays in sync. The result plays when it's done and is saved in your outputs folder.
 
 Clear speech works best. Background music and sound effects don't carry over. Tick **🧹 Clean up background noise first** for noisy clips. **📏 Even loudness** sets a comfortable speaking level (untick it to keep the clip's own level), and **🔊 Volume** makes it louder or quieter. The first time, it downloads about 1 GB.
 
