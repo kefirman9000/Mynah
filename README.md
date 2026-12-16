@@ -52,6 +52,14 @@ Pick one above the SPEAK button:
 
 All three are licensed for commercial use (Chatterbox: MIT, Qwen3-TTS: Apache 2.0).
 
+### Voice changer
+Click **🎭 Voice changer** (next to Merge) to make the speech in a video or audio clip sound like one of your voices:
+1. Drop a clip on the screen (or click **📁 Browse**). Videos and audio files both work.
+2. Pick the voice, and choose **Video (MP4)** or **Audio only** (MP3 or WAV).
+3. Press **🎭 CONVERT**. The words, timing and feeling stay the same, so a video stays in sync. The result plays when it's done and is saved in your outputs folder.
+
+Clear speech works best. Background music and sound effects don't carry over. Tick **🧹 Clean up background noise first** for noisy clips. The first time, it downloads about 1 GB.
+
 ### Merge voices
 Click **🧬 Merge** to open the merge screen (**← Back** or Esc goes back). It has two tabs:
 

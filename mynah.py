@@ -307,7 +307,7 @@ class MergeScreen(ctk.CTkFrame):
         top.pack(fill="x", padx=4, pady=(4, 6))
         ctk.CTkButton(top, text="←  Back", width=90, height=34, font=f["button"], fg_color=SOFT,
                       hover_color=SOFT_HOVER, text_color=TEXT, corner_radius=10,
-                      command=app.close_merge).pack(side="left")
+                      command=app.close_screen).pack(side="left")
         ctk.CTkLabel(top, text="🧬  Merge voices", font=f["h1"], text_color=TEXT).pack(side="left", padx=14)
         self.tab_var = tk.StringVar(value="Blend voices")
         ctk.CTkSegmentedButton(top, values=["Blend voices", "Combine clean parts"], variable=self.tab_var,
@@ -354,27 +354,7 @@ class MergeScreen(ctk.CTkFrame):
                                       "Qwen3-TTS uses only the main voice of a blend." if qwen else "")
 
     def _bg(self, fn, done, busy_msg):
-        """Run fn() off the UI thread; done(ok, result) runs back on the UI thread."""
-        app = self.app
-        if app.busy:
-            return False
-        app.set_busy(True, busy_msg)
-        app.start_spinner()
-
-        def work():
-            try:
-                res, ok = fn(), True
-            except Exception as e:  # noqa: BLE001
-                traceback.print_exc()
-                res, ok = str(e), False
-
-            def finish():
-                app.stop_spinner()
-                app.set_busy(False, "")
-                done(ok, res)
-            app.events.put(("call", finish))
-        threading.Thread(target=work, daemon=True).start()
-        return True
+        return run_job(self.app, fn, done, busy_msg)
 
     # ============================================================ blend tab
     def _build_blend(self, tab):
@@ -871,6 +851,272 @@ class MergeScreen(ctk.CTkFrame):
             self._say(ui, "Mynah is busy — try again in a moment.", WARN_TEXT)
 
 
+class ConvertScreen(ctk.CTkFrame):
+    """Voice changer: re-voice the speech in a video or audio clip as one of your voices."""
+
+    def __init__(self, app):
+        super().__init__(app, fg_color="transparent")
+        self.app = app
+        f = app.fonts
+        self.f = f
+        self.src = None
+        self.result = None      # (output file, preview wav)
+        self.stop_flag = False
+
+        top = ctk.CTkFrame(self, fg_color="transparent")
+        top.pack(fill="x", padx=4, pady=(4, 6))
+        ctk.CTkButton(top, text="←  Back", width=90, height=34, font=f["button"], fg_color=SOFT,
+                      hover_color=SOFT_HOVER, text_color=TEXT, corner_radius=10,
+                      command=app.close_screen).pack(side="left")
+        ctk.CTkLabel(top, text="🎭  Voice changer", font=f["h1"], text_color=TEXT).pack(side="left", padx=14)
+        ctk.CTkLabel(top, text="Make the speech in a video or audio clip sound like one of your voices.",
+                     font=f["body"], text_color=MUTED).pack(side="left", pady=(4, 0))
+
+        cols = ctk.CTkFrame(self, fg_color="transparent")
+        cols.pack(fill="both", expand=True)
+        cols.grid_columnconfigure(0, weight=1, uniform="c")
+        cols.grid_columnconfigure(1, weight=1, uniform="c")
+        cols.grid_rowconfigure(0, weight=1)
+        left = ctk.CTkFrame(cols, fg_color="transparent")
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        right = ctk.CTkFrame(cols, fg_color="transparent")
+        right.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+        # ---- 1. the clip
+        b = app.card(left, "1", "Video or audio clip",
+                     "Clear speech works best. The words, timing and feeling stay the same; only the voice "
+                     "changes. Background music and sound effects don't carry over.", wrap=480, expand=True)
+        self.drop = ctk.CTkFrame(b, fg_color=DROP_BG, border_color=DROP_BORDER, border_width=2, corner_radius=14)
+        self.drop.pack(fill="x")
+        self.drop_title = ctk.CTkLabel(self.drop, text="🎬  Drop a video or audio clip here" if app.dnd
+                                       else "🎬  Pick a video or audio clip", font=f["h2"], text_color=TEXT)
+        self.drop_title.pack(pady=(16, 2))
+        self.drop_sub = ctk.CTkLabel(self.drop, text="mp4, mov, mkv, webm… or wav, mp3, m4a…", font=f["small"],
+                                     text_color=MUTED)
+        self.drop_sub.pack()
+        app.main_button(self.drop, "📁  Browse", self.browse, width=130).pack(pady=(10, 16))
+        self.file_lbl = ctk.CTkLabel(b, text="No clip picked yet.", font=f["body"], text_color=MUTED, anchor="w",
+                                     justify="left", wraplength=480)
+        self.file_lbl.pack(fill="x", pady=(10, 4))
+        self.clean_var = tk.BooleanVar(value=False)
+        self.loud_var = tk.BooleanVar(value=True)
+        ctk.CTkCheckBox(b, text="🧹  Clean up background noise first (for noisy clips)", variable=self.clean_var,
+                        font=f["body"], text_color=TEXT).pack(anchor="w", pady=(8, 2))
+        ctk.CTkCheckBox(b, text="📺  Even loudness (YouTube level)", variable=self.loud_var,
+                        font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
+
+        # ---- 2. the voice and output
+        r = app.card(right, "2", "New voice", expand=True)
+        row = ctk.CTkFrame(r, fg_color="transparent")
+        row.pack(fill="x")
+        self.voice_var = tk.StringVar()
+        self.voice_menu = ctk.CTkOptionMenu(row, variable=self.voice_var, values=["(no voices yet)"], width=240,
+                                            height=36, font=f["body"], dropdown_font=f["body"], fg_color=SOFT,
+                                            button_color=SOFT_HOVER, button_hover_color=DROP_BORDER,
+                                            text_color=TEXT, dynamic_resizing=False)
+        self.voice_menu.pack(side="left")
+        app.soft_button(row, "▶  Hear it", self.hear, width=100).pack(side="left", padx=8)
+
+        ctk.CTkLabel(r, text="Save as", font=f["small"], text_color=MUTED, anchor="w").pack(fill="x", pady=(14, 2))
+        orow = ctk.CTkFrame(r, fg_color="transparent")
+        orow.pack(fill="x")
+        self.out_var = tk.StringVar(value="Video (MP4)")
+        self.out_seg = ctk.CTkSegmentedButton(orow, values=["Video (MP4)", "Audio only"], variable=self.out_var,
+                                              command=lambda _v: self._out_changed(), font=f["body"], height=32)
+        self.out_seg.pack(side="left")
+        self.fmt_var = tk.StringVar(value="MP3")
+        self.fmt_seg = ctk.CTkSegmentedButton(orow, values=["MP3", "WAV"], variable=self.fmt_var,
+                                              font=f["body"], height=32)
+        self.fmt_seg.pack(side="left", padx=10)
+
+        self.go_btn = ctk.CTkButton(r, text="🎭   CONVERT", height=54, font=f["speak"], fg_color=ACCENT,
+                                    hover_color=ACCENT_HOVER, corner_radius=14, command=self.convert)
+        self.go_btn.pack(fill="x", pady=(18, 8))
+        self.progress = ctk.CTkProgressBar(r, height=8, corner_radius=4)
+        self.progress.set(0)
+        self.progress.pack(fill="x")
+        self.status = ctk.CTkLabel(r, text="", font=f["body"], text_color=MUTED, anchor="w", justify="left",
+                                   wraplength=480)
+        self.status.pack(fill="x", pady=(8, 8))
+        res = ctk.CTkFrame(r, fg_color="transparent")
+        res.pack(fill="x")
+        self.play_btn = app.soft_button(res, "▶  Play", self.play, width=90)
+        self.open_btn = app.soft_button(res, "🎬  Open video", self.open_result, width=130)
+        self.save_btn = app.soft_button(res, "💾  Save as…", self.save_as, width=120)
+        self.folder_btn = app.soft_button(res, "📂  Open folder", lambda: open_folder(OUTPUT_DIR), width=130)
+        for w in (self.play_btn, self.open_btn, self.save_btn, self.folder_btn):
+            w.pack(side="left", padx=(0, 8))
+        self._show_result_buttons()
+        self._out_changed()
+
+    # ------------------------------------------------------------ state
+    def refresh(self):
+        voices = Engine.list_voices()
+        self.voice_menu.configure(values=voices or ["(no voices yet)"])
+        cur = self.app.current_voice()
+        if self.voice_var.get() not in voices:
+            self.voice_var.set(cur if cur in voices else (voices[0] if voices else "(no voices yet)"))
+
+    def set_status(self, msg, color=MUTED):
+        self.status.configure(text=msg, text_color=color)
+
+    def _is_video(self):
+        return bool(self.src) and Path(self.src).suffix.lower() in VIDEO_TYPES
+
+    def _out_changed(self):
+        video = self._is_video()
+        self.out_seg.configure(state="normal" if video else "disabled")
+        if not video:
+            self.out_var.set("Audio only")
+        elif self.src and getattr(self, "_last_src", None) != self.src:
+            self.out_var.set("Video (MP4)")
+        self._last_src = self.src
+        audio_out = self.out_var.get() == "Audio only"
+        self.fmt_seg.configure(state="normal" if audio_out else "disabled")
+
+    def _show_result_buttons(self):
+        state = "normal" if self.result else "disabled"
+        for w in (self.play_btn, self.save_btn):
+            w.configure(state=state)
+        is_mp4 = bool(self.result) and Path(self.result[0]).suffix.lower() == ".mp4"
+        self.open_btn.configure(state="normal" if is_mp4 else "disabled")
+
+    def set_file(self, path):
+        path = Path(path)
+        if path.suffix.lower() not in VOICE_SOURCE_TYPES:
+            self.set_status("That's not a video or audio file.", WARN_TEXT)
+            return
+        self.src = str(path)
+        kind = "🎬 Video" if self._is_video() else "🎵 Audio"
+        self.file_lbl.configure(text=f"{kind}:  {path.name}", text_color=TEXT)
+        self.drop_title.configure(text="🎬  Drop another clip to swap it" if self.app.dnd else "🎬  Pick a clip")
+        self._out_changed()
+        self.set_status("Pick the new voice, then press CONVERT.")
+
+    def browse(self):
+        f = filedialog.askopenfilename(
+            title="Pick a video or audio clip",
+            filetypes=[("Video & audio files", " ".join(f"*{t}" for t in VOICE_SOURCE_TYPES)),
+                       ("Video files", " ".join(f"*{t}" for t in VIDEO_TYPES)),
+                       ("Audio files", " ".join(f"*{t}" for t in AUDIO_TYPES)), ("All files", "*.*")])
+        if f:
+            self.set_file(f)
+
+    # ------------------------------------------------------------ actions
+    def hear(self):
+        v = self.voice_var.get()
+        if v not in Engine.list_voices():
+            return
+        if self.app.busy:
+            return self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
+
+        def done(ok, res):
+            if ok:
+                play_wav(res)
+            else:
+                self.set_status(f"❌ {res}", ERR_TEXT)
+        run_job(self.app, lambda: self.app.engine.say(v, f"Hi! This is {v}.", "Normal"), done,
+                f"Saying hi as {v}…")
+
+    def convert(self):
+        if self.app.busy:
+            if self.stop_flag is False and getattr(self, "_running", False):
+                self.stop_flag = True
+                self.set_status("Stopping after this part…", WARN_TEXT)
+            else:
+                self.set_status("Mynah is busy — try again in a moment.", WARN_TEXT)
+            return
+        if not self.src:
+            return self.set_status("Pick a video or audio clip first (step 1).", WARN_TEXT)
+        if not Path(self.src).exists():
+            return self.set_status("That clip isn't there anymore. Pick it again.", ERR_TEXT)
+        voice = self.voice_var.get()
+        if voice not in Engine.list_voices():
+            return self.set_status("Make a voice first: go Back and drop some audio or video of a voice.",
+                                   WARN_TEXT)
+        src, kind = self.src, ("video" if self.out_var.get() == "Video (MP4)" else "audio")
+        fmt, clean, loud = self.fmt_var.get(), self.clean_var.get(), self.loud_var.get()
+        self.stop_flag = False
+        self._running = True
+        eng = self.app.engine
+
+        def say(m):
+            self.app.events.put(("call", lambda: self.set_status(m)))
+
+        def done(ok, res):
+            self._running = False
+            self.go_btn.configure(text="🎭   CONVERT", fg_color=ACCENT, hover_color=ACCENT_HOVER)
+            self.progress.stop()
+            self.progress.configure(mode="determinate")
+            self.progress.set(1 if ok else 0)
+            if not ok:
+                stopped = res == "Stopped."
+                return self.set_status("⏹ Stopped." if stopped else f"❌ {res}", WARN_TEXT if stopped else ERR_TEXT)
+            out, preview, notes = res
+            self.result = (str(out), str(preview))
+            self._show_result_buttons()
+            extra = f" ({', '.join(notes)})" if notes else ""
+            self.set_status(f"✅ Done! Saved as “{Path(out).name}” in your outputs folder{extra}.", OK_TEXT)
+            self.app.set_status(f"🎭 Voice changed: {Path(out).name}", OK_TEXT)
+            play_wav(preview)
+        started = run_job(self.app, lambda: eng.convert_media(src, voice, kind, fmt, clean, loud, say,
+                                                              lambda: self.stop_flag),
+                          done, f"Changing the voice in {Path(src).name}…")
+        if started:
+            self.result = None
+            self._show_result_buttons()
+            self.go_btn.configure(text="✖   STOP", fg_color=RED, hover_color=RED_HOVER)
+            self.progress.configure(mode="indeterminate")
+            self.progress.start()
+            self.set_status("Starting… (the first time, the voice changer downloads about 1 GB)")
+
+    def play(self):
+        if self.result and Path(self.result[1]).exists():
+            play_wav(self.result[1])
+
+    def open_result(self):
+        if self.result and Path(self.result[0]).exists():
+            open_folder(self.result[0])  # opens the file in its default app
+
+    def save_as(self):
+        if not self.result:
+            return
+        out = Path(self.result[0])
+        dest = filedialog.asksaveasfilename(title="Save a copy", initialfile=out.name, defaultextension=out.suffix,
+                                            filetypes=[(out.suffix[1:].upper(), f"*{out.suffix}")])
+        if dest:
+            try:
+                shutil.copy(out, dest)
+                self.set_status(f"💾 Saved a copy to {dest}", OK_TEXT)
+            except OSError as e:
+                self.set_status(f"❌ {e}", ERR_TEXT)
+
+
+def run_job(app, fn, done, busy_msg):
+    """Run fn() off the UI thread; done(ok, result) runs back on the UI thread. False if Mynah is busy."""
+    if app.busy:
+        return False
+    app.set_busy(True, busy_msg)
+    app.start_spinner()
+
+    def work():
+        try:
+            res, ok = fn(), True
+        except InterruptedError as e:
+            res, ok = str(e), False
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            res, ok = str(e), False
+
+        def finish():
+            app.stop_spinner()
+            app.set_busy(False, "")
+            done(ok, res)
+        app.events.put(("call", finish))
+    threading.Thread(target=work, daemon=True).start()
+    return True
+
+
 def fmt_time(sec):
     sec = int(sec)
     return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
@@ -1006,6 +1252,7 @@ class MainWindow(*_BASE):
         body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
         self.body = body
         self.merge_screen = None
+        self.convert_screen = None
         body.grid_columnconfigure(0, weight=3, uniform="col")
         body.grid_columnconfigure(1, weight=2, uniform="col")
         body.grid_rowconfigure(0, weight=1)
@@ -1102,6 +1349,7 @@ class MainWindow(*_BASE):
         self.voice_menu.pack(side="left")
         self.soft_button(row, "▶  Hear it", self.hear_voice, width=100).pack(side="left", padx=8)
         self.soft_button(row, "🧬  Merge", self.open_merge, width=100).pack(side="left")
+        self.soft_button(row, "🎭  Voice changer", self.open_convert, width=140).pack(side="left", padx=(8, 0))
         self.soft_button(row, "📝", self.edit_transcript, width=40).pack(side="left", padx=8)
         self.soft_button(row, "🗑", self.delete_voice, width=40).pack(side="left")
 
@@ -1282,6 +1530,13 @@ class MainWindow(*_BASE):
             return event.action  # same drop reported by a parent widget too
         self._last_drop = (now, event.data)
         paths = [Path(p) for p in split_drop(self, event.data)]
+        if self.convert_open():  # voice changer: the dropped clip is the one to convert
+            media = [p for p in paths if p.suffix.lower() in VOICE_SOURCE_TYPES]
+            if media:
+                self.convert_screen.set_file(media[0])
+            else:
+                self.convert_screen.set_status("Drop a video or audio clip.", WARN_TEXT)
+            return event.action
         if self.merge_open():  # merge screen: files become sources to combine
             media = [str(p) for p in paths if p.suffix.lower() in VOICE_SOURCE_TYPES]
             if media:
@@ -1541,28 +1796,53 @@ class MainWindow(*_BASE):
     def merge_open(self):
         return self.merge_screen is not None and self.merge_screen.winfo_ismapped()
 
+    def convert_open(self):
+        return self.convert_screen is not None and self.convert_screen.winfo_ismapped()
+
+    def _drop_targets(self, *widgets):
+        if not self.dnd:
+            return
+        for w in widgets:
+            try:
+                w.drop_target_register(DND_FILES)
+                w.dnd_bind("<<Drop>>", self.on_drop)
+            except Exception as e:  # noqa: BLE001
+                print(f"[dnd] couldn't register {w}: {e}")
+
+    def _show_screen(self, screen):
+        """Swap the main view for another screen (Back / Esc returns)."""
+        for other in (self.merge_screen, self.convert_screen):
+            if other is not None and other is not screen:
+                other.pack_forget()
+        self.body.pack_forget()
+        screen.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+        self.bind("<Escape>", lambda _e: self.close_screen())
+
+    def close_screen(self):
+        for screen in (self.merge_screen, self.convert_screen):
+            if screen is not None:
+                screen.pack_forget()
+        self.unbind("<Escape>")
+        self.body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+
+    close_merge = close_screen
+
     def open_merge(self, tab=None):
         if self.merge_screen is None:
             self.merge_screen = MergeScreen(self)
-            if self.dnd:
-                for w in (self.merge_screen, self.merge_screen.src_box, self.merge_screen.voice_box):
-                    try:
-                        w.drop_target_register(DND_FILES)
-                        w.dnd_bind("<<Drop>>", self.on_drop)
-                    except Exception as e:  # noqa: BLE001
-                        print(f"[dnd] couldn't register {w}: {e}")
+            self._drop_targets(self.merge_screen, self.merge_screen.src_box, self.merge_screen.voice_box)
         self.merge_screen.refresh()
         if tab:
             self.merge_screen.show_tab(tab)
-        self.body.pack_forget()
-        self.merge_screen.pack(fill="both", expand=True, padx=16, pady=(6, 16))
-        self.bind("<Escape>", lambda _e: self.close_merge())
+        self._show_screen(self.merge_screen)
 
-    def close_merge(self):
-        if self.merge_screen is not None:
-            self.merge_screen.pack_forget()
-        self.unbind("<Escape>")
-        self.body.pack(fill="both", expand=True, padx=16, pady=(6, 16))
+    def open_convert(self):
+        if self.convert_screen is None:
+            self.convert_screen = ConvertScreen(self)
+            cs = self.convert_screen
+            self._drop_targets(cs, cs.drop, cs.drop_title, cs.drop_sub)
+        self.convert_screen.refresh()
+        self._show_screen(self.convert_screen)
 
     def on_call(self, fn):
         fn()

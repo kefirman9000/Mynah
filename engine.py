@@ -272,7 +272,7 @@ def extract_audio(src, dest, sr=REF_SR, max_minutes=None):
     return Path(dest)
 
 
-def load_voice_source(path, sr=REF_SR, tmp_name="source.wav"):
+def load_voice_source(path, sr=REF_SR, tmp_name="source.wav", max_minutes=MAX_SOURCE_MINUTES):
     """Load an audio or video file as mono float32 at `sr`.
 
     Returns (audio, wav_path_or_None, note_or_None). wav_path is set when the sound had to be
@@ -289,12 +289,46 @@ def load_voice_source(path, sr=REF_SR, tmp_name="source.wav"):
         except Exception:  # noqa: BLE001  - e.g. m4a/aac/wma without ffmpeg on PATH: decode it ourselves
             pass
     out = TEMP_DIR / tmp_name
-    extract_audio(path, out, sr=sr, max_minutes=MAX_SOURCE_MINUTES)
+    extract_audio(path, out, sr=sr, max_minutes=max_minutes)
     y, _ = librosa.load(str(out), sr=sr, mono=True)
     note = None
-    if len(y) >= (MAX_SOURCE_MINUTES * 60 - 1) * sr:
-        note = f"used the first {MAX_SOURCE_MINUTES} minutes of {path.name}"
+    if max_minutes and len(y) >= (max_minutes * 60 - 1) * sr:
+        note = f"used the first {max_minutes} minutes of {path.name}"
     return y, out, note
+
+
+def fmt_secs(sec):
+    sec = int(sec)
+    return f"{sec // 3600}:{sec % 3600 // 60:02d}:{sec % 60:02d}" if sec >= 3600 else f"{sec // 60}:{sec % 60:02d}"
+
+
+def unique_path(path):
+    path = Path(path)
+    k = 2
+    while path.exists():
+        path = path.with_name(f"{path.stem.rsplit(' #', 1)[0]} #{k}{path.suffix}")
+        k += 1
+    return path
+
+
+def mux_audio(video, wav, dest):
+    """Copy `video` to `dest` (MP4) with its sound replaced by `wav`."""
+    exe = ffmpeg_exe()
+    if not exe:
+        raise ValueError("Mynah needs ffmpeg for videos. Close Mynah and double-click setup.bat, then try again.")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+    base = [exe, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(video), "-i", str(wav),
+            "-map", "0:v:0", "-map", "1:a:0"]
+    tail = ["-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", str(dest)]
+    err = ""
+    for vcodec in (["-c:v", "copy"], ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                                      "-pix_fmt", "yuv420p"]):
+        r = subprocess.run(base + vcodec + tail, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=flags)
+        if r.returncode == 0 and Path(dest).exists() and Path(dest).stat().st_size > 0:
+            return Path(dest)
+        err = (r.stderr or "").strip()
+    raise ValueError(f"Couldn't make the video.\n\n{err[-400:]}")
 
 
 def convert_audio(src, dest):
@@ -315,6 +349,8 @@ class Engine:
         self.prefer = None         # None (best available) or "cpu" / "cuda"
         self._conds = {}           # (engine, voice, exaggeration, *merged voices) -> prepared conditionals
         self._src_audio = {}       # combine screen: source index -> audio
+        self._vc = None            # voice changer (Chatterbox speech-to-speech)
+        self._vc_key = None        # which voice the voice changer is set to
         self.lock = threading.RLock()  # the window and the voice server take turns on the model
         self.stage = ""            # what loading is doing right now (shown to other apps)
         self.last_error = ""       # why the last load failed (shown to other apps)
@@ -346,6 +382,7 @@ class Engine:
         """Free the voice model's memory (it loads again the next time it's needed)."""
         with self.lock:
             self.model = None
+            self._vc, self._vc_key = None, None
             if self.qwen:
                 self.qwen.close()
                 self.qwen = None
@@ -775,6 +812,175 @@ class Engine:
         sdir = VOICES_DIR / name / "samples"
         files = sorted(p for p in sdir.iterdir() if p.suffix.lower() in VOICE_SOURCE_TYPES) if sdir.exists() else []
         return files or [Engine.reference_path(name)]
+
+    # ---- voice changer: re-voice the speech in a video or audio clip
+    VC_CHUNK = 14.0  # seconds per piece (cut at pauses), so long clips fit in memory
+
+    def _voice_changer(self, say):
+        """Chatterbox's speech-to-speech model. Shares the loaded Chatterbox model when there is one."""
+        from chatterbox.vc import ChatterboxVC
+
+        if self.engine_name == "Chatterbox" and self.model is not None:
+            if self._vc is None or getattr(self._vc, "s3gen", None) is not self.model.s3gen:
+                try:
+                    self._vc = ChatterboxVC(self.model.s3gen, self.device)
+                except TypeError:
+                    self._vc = None
+                self._vc_key = None
+            if self._vc is not None:
+                return self._vc
+        if self._vc is None:
+            device = self._pick_device()
+            say("Loading the voice changer (the first time it downloads about 1 GB)…")
+
+            def load(dev):
+                try:
+                    return ChatterboxVC.from_pretrained(dev)
+                except Exception as e:  # noqa: BLE001
+                    if "xet" not in str(e).lower():
+                        raise
+                    os.environ["HF_HUB_DISABLE_XET"] = "1"  # some networks block this download method
+                    return ChatterboxVC.from_pretrained(dev)
+            try:
+                self._vc = load(device)
+            except Exception as e:  # noqa: BLE001  - not enough graphics memory: use the processor
+                if device != "cuda" or "out of memory" not in str(e).lower():
+                    raise
+                self._vc = load("cpu")
+            self._vc_key = None
+        return self._vc
+
+    def _vc_target(self, vc, voice):
+        """Point the voice changer at a voice (merged voices are blended like in speech)."""
+        key = (voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)))
+        if self._vc_key == key:
+            return
+        parts = self.merge_parts(voice)
+        if not parts:
+            vc.set_target_voice(str(self.reference_path(voice)))
+        else:
+            import librosa
+
+            parts = self._normalize_parts(parts)
+            opts = self.merge_options(voice)
+            main = self._main_part(parts, opts)
+            dicts = {}
+            for p in parts:
+                vc.set_target_voice(str(self.reference_path(p["voice"])))
+                dicts[p["voice"]] = vc.ref_dict
+            ref = dict(dicts[main])
+            if opts["blend_tone"] and all("embedding" in d for d in dicts.values()):
+                ref["embedding"] = self._blend([(dicts[p["voice"]]["embedding"], p["weight"]) for p in parts])
+            vc.ref_dict = ref
+        self._vc_key = key
+
+    @staticmethod
+    def _vc_chunks(y, sr, max_len):
+        """Cut audio into pieces at pauses: [(start, end)] in samples, silence left out."""
+        import librosa
+
+        spans = []
+        for s, e in librosa.effects.split(y, top_db=40, frame_length=2048, hop_length=512):
+            s, e = max(0, s - int(0.05 * sr)), min(len(y), e + int(0.05 * sr))  # keep soft edges
+            if spans and s - spans[-1][1] < int(0.25 * sr) and e - spans[-1][0] <= max_len * sr:
+                spans[-1][1] = e
+            elif spans and e - spans[-1][0] <= max_len * sr and s - spans[-1][1] < int(0.6 * sr):
+                spans[-1][1] = e
+            else:
+                spans.append([s, e])
+        out = []
+        step = int(max_len * sr)
+        for s, e in spans:  # one long stretch with no pause: cut it at the quietest point near the limit
+            while e - s > step:
+                win = y[s + int(step * 0.7): s + step]
+                frame = int(0.02 * sr)
+                n = len(win) // frame
+                cut = s + step
+                if n > 1:
+                    energy = (win[: n * frame].reshape(n, frame) ** 2).mean(axis=1)
+                    cut = s + int(step * 0.7) + int(np.argmin(energy)) * frame
+                out.append((s, cut))
+                s = cut
+            if e - s >= int(0.15 * sr):
+                out.append((s, e))
+        return out
+
+    def convert_media(self, src, voice, out_kind="video", fmt="MP3", clean=False, even_loudness=True,
+                      progress=None, should_stop=None):
+        """Re-voice the speech in `src` (video or audio) as `voice`.
+
+        Timing is kept: each piece goes back where it was, so videos stay in sync.
+        out_kind: "video" (MP4 with the new sound) or "audio" (fmt MP3/WAV).
+        Returns (output_path, preview_wav_path, notes).
+        """
+        import soundfile as sf
+
+        import audiofx
+
+        say = progress or (lambda m: None)
+        stop = should_stop or (lambda: False)
+        src = Path(src)
+        if not self.reference_path(voice).exists():
+            raise ValueError(f"Voice “{voice}” is missing.")
+        is_video = src.suffix.lower() in VIDEO_TYPES
+        out_kind = "video" if (out_kind == "video" and is_video) else "audio"
+        say(f"Reading {src.name}…")
+        y, wav, _ = load_voice_source(src, REF_SR, tmp_name="convert_src.wav", max_minutes=None)
+        if wav:
+            Path(wav).unlink(missing_ok=True)
+        if len(y) < REF_SR * 0.3:
+            raise ValueError(f"{src.name} has no speech to convert.")
+        notes = []
+        if clean:
+            say("Cleaning up background noise…")
+            y = audiofx.clean_noise(y.astype(np.float32), REF_SR)
+            notes.append("background noise cleaned")
+        chunks = self._vc_chunks(y, REF_SR, self.VC_CHUNK)
+        if not chunks:
+            raise ValueError(f"No speech found in {src.name}.")
+
+        with self.lock:
+            vc = self._voice_changer(say)
+            self._vc_target(vc, voice)
+        out_sr = int(getattr(vc, "sr", 24000))
+        ratio = out_sr / REF_SR
+        out = np.zeros(int(len(y) * ratio) + out_sr, dtype=np.float32)
+        piece_in = TEMP_DIR / "convert_piece.wav"
+        for k, (s, e) in enumerate(chunks):
+            if stop():
+                raise InterruptedError("Stopped.")
+            say(f"Changing the voice… part {k + 1} of {len(chunks)} "
+                f"({fmt_secs(s / REF_SR)} of {fmt_secs(len(y) / REF_SR)})")
+            sf.write(piece_in, y[s:e], REF_SR)
+            with self.lock:
+                self._vc_target(vc, voice)  # the voice server may have used the model in between
+                res = vc.generate(str(piece_in))
+            res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
+                             dtype=np.float32).reshape(-1)
+            start, length = int(s * ratio), int((e - s) * ratio)
+            res = res[:length] if len(res) >= length else np.pad(res, (0, length - len(res)))
+            fade = min(int(0.01 * out_sr), len(res) // 4)
+            if fade > 0:
+                res[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+                res[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+            out[start:start + length] += res
+        out = out[: int(len(y) * ratio)]
+        if even_loudness:
+            say("Evening out the loudness…")
+            out = audiofx.loudness(out, out_sr)
+        else:
+            out = audiofx.normalize_peak(out, 0.95)
+
+        preview = write_audio(TEMP_DIR / "convert_result.wav", out, out_sr)
+        base = re.sub(r'[<>:"/\\|?*]+', "_", f"{src.stem} - {voice}")
+        if out_kind == "audio":
+            dest = unique_path(OUTPUT_DIR / f"{base}{'.mp3' if fmt.upper() == 'MP3' else '.wav'}")
+            write_audio(dest, out, out_sr)
+            return dest, preview, notes
+        say("Putting the new voice into the video…")
+        dest = unique_path(OUTPUT_DIR / f"{base}.mp4")
+        mux_audio(src, preview, dest)
+        return dest, preview, notes
 
     # ---- preparing voices for Chatterbox / Turbo
     def _ref_for_model(self, voice):

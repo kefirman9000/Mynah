@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.0
+- 🎭 Voice changer: take a video or audio clip and make the speech in it sound like one of your voices (merged voices too). The words, timing and feeling stay the same, so videos stay in sync. Save the result as a video (MP4 with the new voice) or as audio only (MP3 or WAV). Open it from the 🎭 Voice changer button next to Merge, then drop a clip or click Browse. Works whichever engine is picked. The first time, it downloads about 1 GB.
+- Long clips are cut at pauses into short pieces, so they fit in memory. You can stop partway.
+- Options: clean up background noise first, and even (YouTube) loudness.
+
 ## 1.6.0
 - 🧬 Merge is now a screen inside Mynah instead of a separate window (← Back or Esc returns). It has two tabs:
   - **Blend voices**: sliders per voice with a ▶ to hear each one, plus new options: pick which voice sets the rhythm and texture, and choose whether to blend the sound (tone), the way they talk (accent, delivery), or both. Also Even out, Surprise me, Clear, a style for the preview, ↻ Play again, and "Edit a merged voice" to load and change one you saved.
