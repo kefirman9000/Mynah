@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.11.1
+- **■ Stop sound** in the Voice changer and Merge screens (top right), and **■ Stop** next to ▶ Play in the voice changer's results. You no longer have to go back to the main screen to stop the sound that plays after a conversion.
+
 ## 1.11.0
 - 🎭 Voice changer:
   - **🗣 Match the voice's intonation** (an on/off option, remembered): makes the pitch move as much as the new voice's does, livelier or flatter, so a monotone speaker re-voiced as an animated voice sounds animated too. It works with 🎯 Match the natural pitch.

@@ -312,6 +312,9 @@ class MergeScreen(ctk.CTkFrame):
         self.tab_var = tk.StringVar(value="Blend voices")
         ctk.CTkSegmentedButton(top, values=["Blend voices", "Combine clean parts"], variable=self.tab_var,
                                command=self.show_tab, font=f["button"], height=34).pack(side="right")
+        ctk.CTkButton(top, text="■  Stop sound", width=120, height=34, font=f["button"], fg_color=SOFT,
+                      hover_color=SOFT_HOVER, text_color=TEXT, corner_radius=10,
+                      command=stop_audio).pack(side="right", padx=10)
 
         self.blend_tab = ctk.CTkFrame(self, fg_color="transparent")
         self.combine_tab = ctk.CTkFrame(self, fg_color="transparent")
@@ -947,6 +950,9 @@ class ConvertScreen(ctk.CTkFrame):
                       hover_color=SOFT_HOVER, text_color=TEXT, corner_radius=10,
                       command=app.close_screen).pack(side="left")
         ctk.CTkLabel(top, text="🎭  Voice changer", font=f["h1"], text_color=TEXT).pack(side="left", padx=14)
+        ctk.CTkButton(top, text="■  Stop sound", width=120, height=34, font=f["button"], fg_color=SOFT,
+                      hover_color=SOFT_HOVER, text_color=TEXT, corner_radius=10,
+                      command=stop_audio).pack(side="right")
         ctk.CTkLabel(top, text="Make the speech in a video or audio clip sound like one of your voices.",
                      font=f["body"], text_color=MUTED).pack(side="left", pady=(4, 0))
 
@@ -1058,11 +1064,16 @@ class ConvertScreen(ctk.CTkFrame):
         res.pack(fill="x")
         self.apply_btn = app.main_button(res, "🔄  Apply knobs", self.apply_knobs, width=140)
         self.play_btn = app.soft_button(res, "▶  Play", self.play, width=80)
+        self.stop_btn = app.soft_button(res, "■  Stop", stop_audio, width=80)
         self.open_btn = app.soft_button(res, "🎬  Open video", self.open_result, width=120)
         self.save_btn = app.soft_button(res, "💾  Save as…", self.save_as, width=110)
         self.ab_btn = app.soft_button(res, "🔁  Before / after", self.compare, width=140)
-        for w in (self.apply_btn, self.play_btn, self.ab_btn, self.open_btn, self.save_btn):
+        for w in (self.apply_btn, self.play_btn, self.stop_btn, self.ab_btn):
             w.pack(side="left", padx=(0, 8))
+        res2 = ctk.CTkFrame(r, fg_color="transparent")
+        res2.pack(fill="x", pady=(8, 0))
+        for w in (self.open_btn, self.save_btn):
+            w.pack(in_=res2, side="left", padx=(0, 8))
         brow = ctk.CTkFrame(r, fg_color="transparent")
         brow.pack(fill="x", pady=(8, 0))
         app.soft_button(brow, "📂  Open outputs folder", lambda: open_folder(OUTPUT_DIR), width=180).pack(side="left")
