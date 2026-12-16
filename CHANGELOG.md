@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.16.0
+- 🎭 Voice changer: **🗣 Only where someone talks** (on by default, remembered). Mynah finds the moments where someone is actually talking and changes only those. Music, background noise and sound effects without talking stay exactly as they were, instead of going through the voice changer, which was slower and could turn music into garbled "voice". The status line says how much was changed, e.g. "changed the 3:12 where someone talks, of 10:00". It works best together with 🎵 Keep the background (the talking is found in the voice alone). Untick it to change the whole clip like before. Needs a new CONVERT.
+
 ## 1.15.0
 - 🎭 Voice changer, faster:
   - **⚡ Speed: Draft (fast) / Final (best)**. Draft uses fewer model steps (Chatterbox 5 instead of 10, Seed-VC at most 10) and one pass, about 2× faster, for trying things out. **▶ Try it** is always quick, and uses your last Final conversion when there is one.

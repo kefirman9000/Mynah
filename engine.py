@@ -1155,7 +1155,7 @@ class Engine:
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
                    "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 60.0, "crisp": 15.0, "likeness": 70.0,
                    "passes": 1, "model": "Chatterbox", "steps": 30, "singing": False,
-                   "keep_bg": False, "bg_level": 0.0, "draft": False, "fp16": True,
+                   "keep_bg": False, "bg_level": 0.0, "draft": False, "fp16": True, "only_speech": True,
                    "people": None, "people_n": None}
     # people: None = change every voice to the chosen voice; or {"0": "Voice", "1": "" (keep as is), …}
     # for the people found by who_talks (people_n: how many people, None = work it out).
@@ -1292,7 +1292,8 @@ class Engine:
         return memo[key]
 
     def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False, people=None, people_n=None,
-                passes=1, model="Chatterbox", steps=30, singing=False, keep_bg=False, draft=False, fp16=True):
+                passes=1, model="Chatterbox", steps=30, singing=False, keep_bg=False, draft=False, fp16=True,
+                only_speech=True):
         """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
 
         Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
@@ -1314,7 +1315,7 @@ class Engine:
         mtime = src.stat().st_mtime if src.exists() else 0
         key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
                bool(clean), start, end, json.dumps(people, sort_keys=True), people_n, int(passes),
-               model, int(steps), bool(singing), bool(keep_bg), bool(draft))
+               model, int(steps), bool(singing), bool(keep_bg), bool(draft), bool(only_speech))
         cache = getattr(self, "_vc_cache", None)
         if cache and cache["key"] == key:
             return cache
@@ -1361,6 +1362,20 @@ class Engine:
             jobs.sort(key=lambda j: (j[2], j[0]))   # one voice at a time, so the voice changer switches less
             chunks = jobs
             spans = sorted(jobs, key=lambda j: j[0])
+        elif only_speech:
+            # only where someone talks: music, noise and sound effects are left exactly as they were
+            say("Finding where someone talks…")
+            found = audiofx.speech_spans(voice_in[a:b], REF_SR)
+            if not found:
+                raise ValueError(f"Nobody seems to talk in {src.name}" + (" in that part." if (a, b) != (0, len(y)) else ".")
+                                 + " Untick “Only where someone talks” to change all of it.")
+            mask = np.zeros(len(y), dtype=np.float32)
+            chunks = []
+            for s0, e0 in found:
+                s0, e0 = a + s0, a + e0
+                mask[s0:e0] = 1.0
+                for s, e in self._vc_chunks(voice_in[s0:e0], REF_SR, self.VC_CHUNK) or [(0, e0 - s0)]:
+                    chunks.append((s0 + s, s0 + e, voice))
         else:
             chunks = [(a + s, a + e, voice) for s, e in self._vc_chunks(voice_in[a:b], REF_SR, self.VC_CHUNK)]
         if not chunks:
@@ -1425,7 +1440,7 @@ class Engine:
             self.__dict__.setdefault("_vc_speed", {})[(model, bool(draft))] = secs * max(1, int(passes)) / took
         self._vc_cache = {"key": key, "orig": y, "voice_in": voice_in, "raw": raw, "a": a, "b": b,
                           "src": str(src), "voice": voice, "mask": mask, "spans": spans,
-                          "bg": bg, "full": full}
+                          "bg": bg, "full": full, "auto_mask": bool(only_speech and not people)}
         return self._vc_cache
 
     @staticmethod
@@ -1433,7 +1448,8 @@ class Engine:
         """The options that need a new conversion (the rest are quick knobs)."""
         seed = o["model"] == "Seed-VC"
         return (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"]), o["model"],
-                int(o["steps"]) if seed else 0, bool(o["singing"]) and seed, bool(o["keep_bg"]), bool(o["draft"]))
+                int(o["steps"]) if seed else 0, bool(o["singing"]) and seed, bool(o["keep_bg"]), bool(o["draft"]),
+                bool(o["only_speech"]))
 
     @staticmethod
     def _vc_track(c, s0, e0, median):
@@ -1633,6 +1649,8 @@ class Engine:
             if lo is not None and lv is not None:
                 v = np.asarray(v, dtype=np.float32) * float(10 ** ((lo - lv + float(o["volume"])) / 20))
             mixed = (v * ramp + c["orig"][a:b] * (1 - ramp)).astype(np.float32)
+            if c.get("auto_mask") and o["even"] and (c["a"], c["b"]) == (0, len(c["orig"])) and not window:
+                mixed = audiofx.loudness(mixed, sr, target_lufs=-16.0 + float(o["volume"]), ceiling_db=-2.0)
             mixed = audiofx.smooth_limit(mixed, sr, -1.0)
             if window:
                 return mixed
@@ -1676,7 +1694,8 @@ class Engine:
             raise ValueError(f"Voice “{voice}” is missing.")
         c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, people=o["people"], people_n=o["people_n"],
                          passes=o["passes"], model=o["model"], steps=o["steps"], singing=o["singing"],
-                         keep_bg=o["keep_bg"], draft=o["draft"], fp16=o["fp16"])
+                         keep_bg=o["keep_bg"], draft=o["draft"], fp16=o["fp16"],
+                         only_speech=o["only_speech"])
         say("Adding the finishing touches…")
         out = self._vc_render(c, o)
         return self._vc_save(c, out, out_kind, fmt, say)
@@ -1708,6 +1727,9 @@ class Engine:
         preview = write_audio(TEMP_DIR / "convert_result.wav", out, REF_SR)
         base = re.sub(r'[<>:"/\\|?*]+', "_", f"{src.stem} - {voice}")
         notes = []
+        if c.get("auto_mask") and c.get("mask") is not None:
+            talk = float(c["mask"].sum()) / REF_SR
+            notes.append(f"changed the {fmt_secs(talk)} where someone talks, of {fmt_secs(len(c['orig']) / REF_SR)}")
         m = c.get("plan") or {}
         if m.get("semis"):
             notes.append(f"pitch matched: {m['from']:.0f} Hz → {m['to']:.0f} Hz ({m['semis']:+.1f} semitones)")
@@ -1735,7 +1757,7 @@ class Engine:
             raise ValueError("Convert a clip first.")
         o = {**self.VC_DEFAULTS, **(opts or {})}
         if (bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8]
-                or self._vc_key_tail(o) != tuple(c["key"][8:16])):
+                or self._vc_key_tail(o) != tuple(c["key"][8:17])):
             raise ValueError("Clean-up, who gets changed, the model, the extra pass, keeping the background and the "
                              "part to change need a new CONVERT.")
         out = self._vc_render(c, o)
@@ -1756,7 +1778,7 @@ class Engine:
             if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
                 return False
             # a final-quality conversion is fine for a quick preview too
-            return (c["key"][5] == bool(o["clean"]) and tuple(c["key"][8:15]) == self._vc_key_tail(o)[:7]
+            return (c["key"][5] == bool(o["clean"]) and tuple(c["key"][8:15]) == self._vc_key_tail(o)[:7] and c["key"][16:17] == (bool(o["only_speech"]),)
                     and (partial or c["key"][6:8] == (o["start"], o["end"])))
         c = getattr(self, "_vc_cache", None)
         if not fits(c, False):
@@ -1770,7 +1792,8 @@ class Engine:
                 full = getattr(self, "_vc_cache", None)
                 c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, people=o["people"], people_n=o["people_n"],
                                  passes=o["passes"], model=o["model"], steps=o["steps"], singing=o["singing"],
-                                 keep_bg=o["keep_bg"], draft=True, fp16=o["fp16"])
+                                 keep_bg=o["keep_bg"], draft=True, fp16=o["fp16"],
+                                 only_speech=o["only_speech"])
                 self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
                 self._vc_preview_cache = c
         nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)

@@ -565,6 +565,58 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0
     return res.astype(np.float32)
 
 
+def speech_spans(y, sr, min_len=0.25, gap=0.35, pad=0.15):
+    """Where someone is talking: [(start, end)] in samples.
+
+    Per 20 ms: loud enough (against the clip's own range), pitched like a voice (60–400 Hz) or right
+    next to a pitched moment (consonants), and not noise-like. Short gaps are joined, blips dropped,
+    and each span gets a little room. Works best on a voice alone (e.g. after separating the music).
+    """
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if len(y) < sr // 4:
+        return []
+    hop = int(0.02 * sr)
+    rms = librosa.feature.rms(y=y, frame_length=2 * hop, hop_length=hop)[0]
+    db = 20 * np.log10(np.maximum(rms, 1e-6))
+    top = float(np.percentile(db, 95))
+    loud = db > max(top - 35, float(np.percentile(db, 20)) + 6)
+    f0 = librosa.yin(y, fmin=60, fmax=400, sr=sr, frame_length=4 * hop, hop_length=hop)[: len(db)]
+    # yin returns a value everywhere: keep frames where the waveform really repeats (periodic)
+    ac = np.zeros(len(db), bool)
+    for i in range(len(db)):
+        seg = y[i * hop:i * hop + 4 * hop]
+        if len(seg) < 4 * hop or not loud[i]:
+            continue
+        p = int(sr / f0[i]) if f0[i] > 0 else 0
+        if p <= 0 or p * 2 > len(seg):
+            continue
+        a_, b_ = seg[:-p], seg[p:]
+        den = np.sqrt(np.dot(a_, a_) * np.dot(b_, b_)) + 1e-9
+        ac[i] = np.dot(a_, b_) / den > 0.5
+    flat = librosa.feature.spectral_flatness(y=y, n_fft=4 * hop, hop_length=hop)[0][: len(db)]
+    near = np.convolve(ac.astype(float), np.ones(15), mode="same") > 0   # within ~150 ms of voicing
+    speech = loud & (ac | (near & (flat < 0.35)))
+    spans, start = [], None
+    for i, on in enumerate(np.append(speech, False)):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            spans.append([start * hop, i * hop])
+            start = None
+    joined = []
+    for s0, e0 in spans:
+        if joined and s0 - joined[-1][1] < gap * sr:
+            joined[-1][1] = e0
+        else:
+            joined.append([s0, e0])
+    out = []
+    for s0, e0 in joined:
+        if e0 - s0 >= min_len * sr:
+            out.append((max(0, s0 - int(pad * sr)), min(len(y), e0 + int(pad * sr))))
+    return out
+
+
 def clarity_match(conv, orig, sr, amount=0.6, mask=None, ref=None):
     """Bring back brightness where the new voice went dull but the original was clear.
 

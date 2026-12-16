@@ -1031,6 +1031,11 @@ class ConvertScreen(ctk.CTkFrame):
                         font=f["body"], text_color=TEXT,
                         command=lambda: save_settings(vc_singing=bool(self.singing_var.get()))).pack(anchor="w", pady=2)
         self._knob(self.seed_box, "steps", "⚙  Quality steps", 10, 60, 10, 30, lambda v: f"{v:.0f}")
+        # only where someone talks
+        self.speech_var = tk.BooleanVar(value=app.settings.get("vc_only_speech", True))
+        ctk.CTkCheckBox(k, text="🗣  Only where someone talks: music, noise and sounds stay as they were, and it's "
+                                "quicker (needs a new CONVERT)", variable=self.speech_var, font=f["body"], text_color=TEXT,
+                        command=lambda: save_settings(vc_only_speech=bool(self.speech_var.get()))).pack(anchor="w", pady=(6, 2))
         # keep the music and sounds
         self.bg_var = tk.BooleanVar(value=app.settings.get("vc_keep_bg", False))
         ctk.CTkCheckBox(k, text="🎵  Keep the background (music, sound effects): only the voice is changed "
@@ -1171,7 +1176,7 @@ class ConvertScreen(ctk.CTkFrame):
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
         o["steps"] = int(round(o.get("steps", 30)))
-        o.update(draft=self.quality_var.get().startswith("Draft"), fp16=bool(self.fp16_var.get()),
+        o.update(only_speech=bool(self.speech_var.get()), draft=self.quality_var.get().startswith("Draft"), fp16=bool(self.fp16_var.get()),
                  model=self.model_var.get(), singing=bool(self.singing_var.get()), keep_bg=bool(self.bg_var.get()),
                  passes=2 if self.pass_var.get() else 1, people=self.people_opts(self.voice_var.get()), people_n=self._people_n() if self.people else None,
                  match=self.match_var.get(), style=self.style_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
