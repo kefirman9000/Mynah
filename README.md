@@ -42,7 +42,7 @@ The saved file is updated automatically.
 
 ### Better voices
 - Keep **🧹 Clean up background noise** ticked (it's on by default).
-- Long files are OK: give it a whole video or podcast, and Mynah picks the clearest ~18 seconds of the main speaker, skipping silence, music-like parts and other people as best it can. Click **▶ Hear it** to check what it picked.
+- Long files are OK: give it a whole video or podcast, and Mynah picks the clearest ~18 seconds, skipping silence and music-like parts. If more than one person talks in it, Mynah opens the merge screen so you can pick who. Click **▶ Hear it** to check what it picked.
 
 ### Engines
 Pick one above the SPEAK button:
@@ -72,7 +72,7 @@ Click **🧬 Merge** to open the merge screen (**← Back** or Esc goes back). I
   - **Even out**, **🎲 Surprise me** and **Clear** for the sliders, and **Edit a merged voice** to load one you saved and change it.
 
   Click **▶ Preview**, adjust, then **💾 Save voice**. Similar voices blend best. Blending uses the Chatterbox engines. With Qwen3-TTS, a merged voice speaks as its main voice.
-- **Combine clean parts**: make ONE voice from the best bits of several sources. Add videos or recordings (**📁 Add files**, or drag them onto the screen) or your saved voices, and use the sliders to set how much comes from each. Click **🔍 Find clean parts**: Mynah skips silence, music and other speakers and ticks the cleanest parts. Click ▶ to hear a part, untick the ones you don't like and use ↑ ↓ to order them (the top ones count most). Then **▶ Preview** and **💾 Save voice**. Works with every engine.
+- **Combine clean parts**: make ONE voice from the best bits of several sources. Add videos or recordings (**📁 Add files**, or drag them onto the screen) or your saved voices, and use the sliders to set how much comes from each. Click **🔍 Find clean parts**: Mynah skips silence and music and ticks the cleanest parts. If more than one person talks in a source, pick who under it (**Use**: Person 1, Person 2… or Everyone, ▶ to hear them). If it guessed the number of people wrong, set **People** under the source. Click ▶ to hear a part, untick the ones you don't like and use ↑ ↓ to order them (the top ones count most). Then **▶ Preview** and **💾 Save voice**. Works with every engine.
 
 ### Pronunciations
 Click **🗣 Pronunciations** and add words that come out wrong, spelled the way they sound (for example `GIF → jif`). They're used for every voice and engine. Use ▶ to test.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.9.0
+- 👥 Pick the person in a conversation. Mynah now works out who is talking when (using Chatterbox's speaker model), so a podcast, interview or video with several people no longer gets boiled down to whoever has the best mic.
+  - **Combine clean parts**: under each source with more than one person there's a **Use** menu (Person 1, Person 2, … or Everyone, with how long each one talks) and a ▶ to hear a sample. Changing it re-picks the parts instantly. Each part in the list says which person it's from.
+  - **People** menu (Auto, 1–5) under each source, in case Mynah guesses the number of people wrong.
+  - Dropping (or browsing) a single file with more than one person talking in the main window now opens this screen, so you can pick who the voice should be.
+- Fix: in Combine clean parts, a person with a quieter or lower-quality mic was skipped as "someone else". The "Skip parts that sound like someone else" option is replaced by the person picker.
+
 ## 1.8.0
 - 🎛 Knobs on the voice changer, to play with how it comes out:
   - **Pitch** (−12 to +12), **Tone** (deeper ↔ brighter), **Voice strength** (lower mixes some of the original voice back in) and **Volume**.

@@ -588,7 +588,8 @@ class MergeScreen(ctk.CTkFrame):
         left, right = self._columns(tab)
         b = self.app.card(left, "1", "Sources",
                           "Add videos, recordings or saved voices. Mynah takes the cleanest bits of each and "
-                          "joins them into ONE voice. The slider sets how much comes from each source.",
+                          "joins them into ONE voice. The slider sets how much comes from each source. If "
+                          "more than one person talks in a source, pick who under it.",
                           expand=True, wrap=480)
         self.src_box = ctk.CTkScrollableFrame(b, fg_color=SOFT, corner_radius=12, height=150)
         self.src_box.pack(fill="both", expand=True)
@@ -614,8 +615,7 @@ class MergeScreen(ctk.CTkFrame):
         self.skip_other_var = tk.BooleanVar(value=True)
         self.skip_music_var = tk.BooleanVar(value=True)
         self.combine_clean_var = tk.BooleanVar(value=True)
-        for text, var in (("Skip parts that sound like someone else", self.skip_other_var),
-                          ("Skip parts that sound like music", self.skip_music_var),
+        for text, var in (("Skip parts that sound like music", self.skip_music_var),
                           ("🧹  Clean up background noise", self.combine_clean_var)):
             ctk.CTkCheckBox(b, text=text, variable=var, font=self.f["body"],
                             text_color=TEXT).pack(anchor="w", pady=2)
@@ -700,7 +700,72 @@ class MergeScreen(ctk.CTkFrame):
             ctk.CTkSlider(row, from_=0, to=100, number_of_steps=100, variable=src["weight"],
                           command=lambda _v: self._source_pcts()).pack(side="right", fill="x", expand=True, padx=6)
             self.src_pcts.append(pct)
+            if src.get("found") is not None:
+                self._people_line(i, src)
         self._source_pcts()
+
+    @staticmethod
+    def _person_label(p):
+        return f"Person {p['id'] + 1} · {fmt_time(p['seconds'])} ({round(p['share'] * 100)}%)"
+
+    def _people_line(self, i, src):
+        """Under a source: who to use (when more than one person talks) and how many people."""
+        found = src["found"]
+        line = ctk.CTkFrame(self.src_box, fg_color=ROW_BG, corner_radius=10)
+        line.pack(fill="x", padx=(24, 4), pady=(0, 4))
+        if len(found) > 1:
+            names = [self._person_label(p) for p in found] + ["Everyone"]
+            cur = src.get("speaker", 0)
+            var = tk.StringVar(value="Everyone" if cur == "all" else names[min(int(cur), len(found) - 1)])
+            ctk.CTkLabel(line, text="👥  Use", font=self.f["body"], text_color=TEXT).pack(side="left", padx=(10, 6))
+            self._menu(line, var, names, width=200,
+                       command=lambda v, i=i, names=names: self.pick_person(i, "all" if v == "Everyone"
+                                                                             else names.index(v))).pack(side="left")
+            ctk.CTkButton(line, text="▶", width=30, height=28, fg_color=SOFT, hover_color=SOFT_HOVER, text_color=TEXT,
+                          command=lambda i=i: self.hear_person(i)).pack(side="left", padx=6)
+        else:
+            ctk.CTkLabel(line, text="👤  One person talking", font=self.f["small"],
+                         text_color=MUTED).pack(side="left", padx=10, pady=6)
+        pv = tk.StringVar(value="Auto" if not src.get("people") else str(src["people"]))
+        self._menu(line, pv, ["Auto", "1", "2", "3", "4", "5"], width=70,
+                   command=lambda v, i=i: self.set_people(i, None if v == "Auto" else int(v))).pack(side="right", padx=6)
+        ctk.CTkLabel(line, text="People", font=self.f["small"], text_color=MUTED).pack(side="right")
+
+    def pick_person(self, i, spk):
+        self.sources[i]["speaker"] = spk
+        self.find_parts()
+
+    def set_people(self, i, n):
+        self.sources[i]["people"] = n
+        self.sources[i]["speaker"] = 0
+        self.find_parts()
+
+    def hear_person(self, i):
+        src = self.sources[i]
+        path, spk, people, music = src["path"], src.get("speaker", 0), src.get("people"), self.skip_music_var.get()
+
+        def done(ok, res):
+            if ok:
+                play_wav(res)
+            else:
+                self._say(self.combine_ui, f"❌ {res}", ERR_TEXT)
+        if not self._bg(lambda: self.app.engine.speaker_sample(path, spk, skip_music=music, people=people), done,
+                        "Getting a sample…"):
+            self._say(self.combine_ui, "Mynah is busy — try again in a moment.", WARN_TEXT)
+
+    def start_with(self, path, name="", clean=True):
+        """Open with one file (from the main window) whose clip has several people in it."""
+        self.show_tab("Combine clean parts")
+        self.sources = [{"path": str(path), "weight": tk.DoubleVar(value=50), "title": Path(path).name}]
+        self.pieces, self.piece_vars = [], []
+        self.combine_clean_var.set(clean)
+        ui = self.combine_ui
+        ui["name"].delete(0, "end")
+        if name:
+            ui["name"].insert(0, name)
+        self._fill_sources()
+        self._fill_pieces()
+        self.find_parts(first_msg=True)
 
     def _source_pcts(self):
         total = sum(s["weight"].get() for s in self.sources) or 1
@@ -708,15 +773,15 @@ class MergeScreen(ctk.CTkFrame):
             lbl.configure(text=f"{round(s['weight'].get() / total * 100)}%")
 
     # ---- parts
-    def find_parts(self):
+    def find_parts(self, first_msg=False):
         ui = self.combine_ui
         if not self.sources:
             return self._say(ui, "Add at least one source first.", WARN_TEXT)
         if sum(s["weight"].get() for s in self.sources) <= 0:
             return self._say(ui, "Move at least one source slider above zero.", WARN_TEXT)
-        srcs = [{"path": s["path"], "weight": s["weight"].get(), "title": s["title"].replace("🎙 ", "")}
-                for s in self.sources]
-        target, other, music = float(self.len_var.get()), self.skip_other_var.get(), self.skip_music_var.get()
+        srcs = [{"path": s["path"], "weight": s["weight"].get(), "title": s["title"].replace("🎙 ", ""),
+                 "speaker": s.get("speaker", 0), "people": s.get("people")} for s in self.sources]
+        target, other, music = float(self.len_var.get()), True, self.skip_music_var.get()
         def say(m):  # progress from the worker thread, shown on this screen
             self.app.events.put(("call", lambda: self._say(ui, m)))
 
@@ -724,10 +789,20 @@ class MergeScreen(ctk.CTkFrame):
             self.find_btn.configure(state="normal", text="🔍  Find clean parts")
             if not ok:
                 return self._say(ui, f"❌ {res}", ERR_TEXT)
-            self.pieces, notes = res
+            self.pieces, notes, people = res
+            for src, found in zip(self.sources, people):
+                src["found"] = found
+            self._fill_sources()
             self._fill_pieces()
             extra = f" ({'; '.join(notes)})" if notes else ""
-            self._say(ui, f"Found {len(self.pieces)} parts{extra}. The best ones are ticked. "
+            many = [i for i, f in enumerate(people) if len(f) > 1]
+            if first_msg and many:
+                n = len(people[many[0]])
+                self._say(ui, f"👥 {n} people are talking in this clip. Pick who to use under the file "
+                              "(▶ plays a sample), check the parts, then Save voice.", WARN_TEXT)
+                return
+            who = " Pick who to use under each file with more than one person." if many else ""
+            self._say(ui, f"Found {len(self.pieces)} parts{extra}. The best ones are ticked.{who} "
                           "Listen, untick any you don't like, then Preview.", OK_TEXT)
         if self._bg(lambda: self.app.engine.analyze_sources(srcs, target, other, music, say), done,
                     "Finding clean parts…"):
@@ -755,6 +830,9 @@ class MergeScreen(ctk.CTkFrame):
             row.pack(fill="x", padx=4, pady=2)
             name = pc["name"] if len(pc["name"]) <= 18 else pc["name"][:16] + "…"
             label = f"{name}  {fmt_time(pc['s'])}–{fmt_time(pc['e'])}  ({pc['e'] - pc['s']:.1f} s)"
+            src = self.sources[pc["src"]] if pc["src"] < len(self.sources) else {}
+            if len(src.get("found") or []) > 1:
+                label += f"  · person {pc.get('spk', 0) + 1}"
             ctk.CTkCheckBox(row, text=label, variable=var, font=self.f["small"], text_color=TEXT,
                             command=lambda i=i, r=row: self._toggle_piece(i, r)).pack(side="left", padx=8, pady=5)
             for txt, cmd in (("↓", lambda i=i: self.move_piece(i, 1)), ("↑", lambda i=i: self.move_piece(i, -1)),
@@ -2026,9 +2104,24 @@ class MainWindow(*_BASE):
         self.run_bg(self._make_voice, name, list(files), self.clean_var.get(), extra)
 
     def _make_voice(self, name, files, clean, extra=None):
-        result = self.engine.create_voice(name, files, clean=clean, extra_info=extra,
-                                          progress=lambda m: self.events.put(("status", m)))
+        say = lambda m: self.events.put(("status", m))  # noqa: E731
+        if len(files) == 1 and not (extra or {}).get("recorded"):
+            try:  # more than one person talking? let them pick who
+                info = self.engine.who_talks(files[0], progress=say)
+                if len(info["speakers"]) > 1:
+                    self.events.put(("many_people", (name, files[0], clean)))
+                    return
+            except Exception:  # noqa: BLE001 - fall back to the usual way
+                traceback.print_exc()
+        result = self.engine.create_voice(name, files, clean=clean, extra_info=extra, progress=say)
         self.events.put(("voice_made", result))
+
+    def on_many_people(self, data):
+        name, path, clean = data
+        self.stop_spinner()
+        self.set_busy(False, "")
+        self.open_merge()
+        self.merge_screen.start_with(path, name, clean)
 
     def on_voice_made(self, result):
         name, secs, notes = result

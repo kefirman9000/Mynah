@@ -125,7 +125,7 @@ def clean_noise(y, sr):
 
 # ====================================================================== 3. best-part picker
 
-def score_regions(y, sr, skip_other_speakers=True, skip_music=True, piece=5.0):
+def score_regions(y, sr, skip_other_speakers=True, skip_music=True, piece=5.0, merge_gap=0.35):
     """Cut speech into pieces of up to `piece` seconds and score how clean each one is.
 
     Returns a list of dicts: s, e (samples), score, plus why a piece scored low
@@ -137,7 +137,7 @@ def score_regions(y, sr, skip_other_speakers=True, skip_music=True, piece=5.0):
     # merge regions separated by short pauses, then cut long ones into ~piece-second bits
     merged = []
     for s, e in intervals:
-        if merged and (s - merged[-1][1]) < 0.35 * sr:
+        if merged and (s - merged[-1][1]) < merge_gap * sr:
             merged[-1][1] = e
         else:
             merged.append([s, e])
@@ -278,6 +278,76 @@ def pick_across(sources, sr, target=18.0, min_score=None):
         row.sort(key=lambda t: weights[t[0]], reverse=True)
         order += row
     return order
+
+
+# ====================================================================== 4. who is talking
+
+def mfcc_embeddings(y, sr, regions):
+    """Simple voice fingerprints (used when the speaker model isn't available)."""
+    import librosa
+
+    feats = []
+    for r in regions:
+        seg = y[r["s"]:r["e"]]
+        m = librosa.feature.mfcc(y=seg, sr=sr, n_mfcc=20)
+        feats.append(np.concatenate([m[1:].mean(axis=1), m[1:].std(axis=1)]))
+    x = np.asarray(feats, dtype=np.float64)
+    x = (x - x.mean(axis=0)) / (x.std(axis=0) + 1e-6)
+    return x
+
+
+def cluster_speakers(emb, durations, cut=0.22, n_people=None, min_share=0.06, min_seconds=4.0, max_people=6):
+    """Group speech pieces by who is talking.
+
+    emb: one fingerprint per piece. durations: seconds per piece.
+    cut: how different two groups must sound to count as different people (cosine distance;
+    0.22 suits Chatterbox's speaker model). n_people: force a number of people instead.
+    Returns labels (0 = the person who talks most, 1 = next, ...).
+    Tiny groups (a cough, a laugh) are folded into the closest real person.
+    """
+    from scipy.cluster.hierarchy import fcluster, linkage
+    from scipy.spatial.distance import pdist
+
+    n = len(emb)
+    durations = np.asarray(durations, dtype=np.float64)
+    if n < 2 or n_people == 1:
+        return np.zeros(n, dtype=int)
+    e = np.asarray(emb, dtype=np.float64)
+    e = e / (np.linalg.norm(e, axis=1, keepdims=True) + 1e-9)
+    tree = linkage(pdist(e, "cosine"), "average")
+    total = durations.sum()
+    floor = max(min_seconds, min_share * total) if not n_people else min(min_seconds, 0.03 * total)
+
+    def fold(lab):  # fold groups too small to be a real person into the closest one
+        lab = lab.copy()
+        for _ in range(10):
+            ids = np.unique(lab)
+            time = {c: durations[lab == c].sum() for c in ids}
+            big = [c for c in ids if time[c] >= floor]
+            small = [c for c in ids if c not in big]
+            if not small or not big:
+                break
+            cent = {c: e[lab == c].mean(axis=0) for c in big}
+            for c in small:
+                for i in np.flatnonzero(lab == c):
+                    lab[i] = max(big, key=lambda bb: float(e[i] @ cent[bb]))
+        return lab
+
+    if n_people:  # split further until that many real (not tiny) groups exist
+        want = min(int(n_people), n)
+        lab = fold(fcluster(tree, want, "maxclust") - 1)
+        for k in range(want + 1, min(n, want + 12) + 1):
+            if len(np.unique(lab)) >= want:
+                break
+            lab = fold(fcluster(tree, k, "maxclust") - 1)
+    else:
+        lab = fcluster(tree, cut, "distance") - 1
+        if len(np.unique(lab)) > max_people:
+            lab = fcluster(tree, max_people, "maxclust") - 1
+        lab = fold(lab)
+    order = sorted(np.unique(lab), key=lambda c: -durations[lab == c].sum())  # 0 = talks the most
+    remap = {c: i for i, c in enumerate(order)}
+    return np.array([remap[c] for c in lab], dtype=int)
 
 
 # ====================================================================== 5. enhance

@@ -349,6 +349,8 @@ class Engine:
         self.prefer = None         # None (best available) or "cpu" / "cuda"
         self._conds = {}           # (engine, voice, exaggeration, *merged voices) -> prepared conditionals
         self._src_audio = {}       # combine screen: source index -> audio
+        self._ve = None            # speaker model (tells people apart); False = unavailable
+        self._who = {}             # (file, mtime, skip_music) -> who talks when
         self._vc = None            # voice changer (Chatterbox speech-to-speech)
         self._vc_key = None        # which voice the voice changer is set to
         self.lock = threading.RLock()  # the window and the voice server take turns on the model
@@ -688,32 +690,168 @@ class Engine:
         return name, mix
 
     # ---- one voice from the clean parts of several sources
+    # ---- who is talking (for clips with more than one person)
+    def _speaker_encoder(self):
+        """Chatterbox's speaker model: the one already loaded, else its small file (a few MB)."""
+        if self._ve is False:
+            return None
+        if self._ve is not None:
+            return self._ve
+        try:
+            ve = getattr(self.model, "ve", None) if self.model is not None else None
+            if ve is None:
+                from chatterbox.models.voice_encoder import VoiceEncoder
+                from huggingface_hub import hf_hub_download
+                from safetensors.torch import load_file
+
+                try:
+                    path = hf_hub_download("ResembleAI/chatterbox", "ve.safetensors")
+                except Exception as e:  # noqa: BLE001
+                    if "xet" not in str(e).lower():
+                        raise
+                    os.environ["HF_HUB_DISABLE_XET"] = "1"
+                    path = hf_hub_download("ResembleAI/chatterbox", "ve.safetensors")
+                ve = VoiceEncoder()
+                ve.load_state_dict(load_file(path))
+                ve.to("cpu").eval()
+            self._ve = ve
+        except Exception as e:  # noqa: BLE001
+            print(f"[speakers] speaker model unavailable, using simple fingerprints: {e}")
+            self._ve = False
+            return None
+        return self._ve
+
+    def _fingerprints(self, y, sr, regions):
+        import audiofx
+
+        ve = self._speaker_encoder()
+        self._fp_kind = "model"
+        if ve is not None:
+            try:
+                import librosa
+
+                ve_sr = int(getattr(getattr(ve, "hp", None), "sample_rate", 16000))
+                # resample here (the model's own resampling needs an extra package Mynah doesn't install)
+                y16 = librosa.resample(y, orig_sr=sr, target_sr=ve_sr) if sr != ve_sr else y
+                wavs = []
+                for r in regions:
+                    w = y16[int(r["s"] * ve_sr / sr):int(r["e"] * ve_sr / sr)]
+                    if len(w) < int(1.7 * ve_sr):  # the model needs ~1.6 s; repeat short bits
+                        w = np.tile(w, int(np.ceil(1.7 * ve_sr / max(len(w), 1))))
+                    wavs.append(w.astype(np.float32))
+                with self.lock:
+                    return np.asarray(ve.embeds_from_wavs(wavs, ve_sr, trim_top_db=None, batch_size=32))
+            except Exception as e:  # noqa: BLE001
+                print(f"[speakers] speaker model failed, using simple fingerprints: {e}")
+        self._fp_kind = "simple"
+        return audiofx.mfcc_embeddings(y, sr, regions)
+
+    def who_talks(self, path, skip_music=True, progress=None, people=None):
+        """Find the people talking in a file. Cached, so asking again is instant.
+
+        people: None = work out how many people, or a number to split into.
+        Returns {"y", "regions" (each with "spk"), "speakers": [{"id", "seconds", "share"}]}.
+        Person 0 talks the most.
+        """
+        import audiofx
+
+        say = progress or (lambda m: None)
+        path = Path(path)
+        base = (str(path), path.stat().st_mtime if path.exists() else 0, bool(skip_music))
+        key = base + (people,)
+        if key in self._who:
+            return self._who[key]
+        prev = next((v for k, v in self._who.items() if k[:3] == base), None)
+        if prev is not None:  # same file, another number of people: only regroup
+            regions = [dict(r) for r in prev["regions"]]
+            return self._group(path, prev["y"], regions, prev["emb"], prev["note"], people, key)
+        say(f"Reading {path.name}…")
+        y, wav, note = load_voice_source(path, REF_SR, tmp_name="who.wav")
+        if wav:
+            Path(wav).unlink(missing_ok=True)
+        y = y.astype(np.float32)
+        say(f"Finding who is talking in {path.name}…")
+        regions = audiofx.score_regions(y, REF_SR, skip_other_speakers=False, skip_music=skip_music,
+                                        piece=2.5, merge_gap=0.2)
+        if not regions and len(y) >= REF_SR * 0.8:  # short clip with no pauses: use it whole
+            regions = [{"s": 0, "e": len(y), "score": 0.0, "why": ""}]
+        durs = [(r["e"] - r["s"]) / REF_SR for r in regions]
+        emb = None
+        if sum(durs) >= 8 and len(regions) >= 3:
+            emb = self._fingerprints(y, REF_SR, regions)
+            emb = (emb, self._fp_kind)
+        return self._group(path, y, regions, emb, note, people, key)
+
+    def _group(self, path, y, regions, emb, note, people, key):
+        import audiofx
+
+        durs = [(r["e"] - r["s"]) / REF_SR for r in regions]
+        labels = np.zeros(len(regions), dtype=int)
+        if emb is not None:
+            e, kind = emb
+            labels = audiofx.cluster_speakers(e, durs, cut=0.22 if kind == "model" else 1.3, n_people=people)
+        for r, lab in zip(regions, labels):
+            r["spk"] = int(lab)
+        total = sum(durs) or 1.0
+        speakers = []
+        for k in sorted(set(int(x) for x in labels)):
+            secs = sum(d for d, lab in zip(durs, labels) if lab == k)
+            speakers.append({"id": k, "seconds": round(secs, 1), "share": round(secs / total, 3)})
+        info = {"y": y, "regions": regions, "speakers": speakers, "note": note, "emb": emb}
+        if len(self._who) > 8:
+            self._who.clear()
+        self._who[key] = info
+        return info
+
+    def speaker_sample(self, path, spk, seconds=5.0, skip_music=True, people=None):
+        """A few clear seconds of one person, to listen to. Returns a WAV path."""
+        info = self.who_talks(path, skip_music, people=people)
+        regs = sorted((r for r in info["regions"] if spk in ("all", r.get("spk"))), key=lambda r: -r["score"])
+        parts, used = [], 0.0
+        gap = np.zeros(int(0.2 * REF_SR), dtype=np.float32)
+        for r in regs:
+            if used >= seconds:
+                break
+            parts += [info["y"][r["s"]:r["e"]], gap]
+            used += (r["e"] - r["s"]) / REF_SR
+        if not parts:
+            raise ValueError("Nothing to play.")
+        return write_audio(TEMP_DIR / "speaker_sample.wav", np.concatenate(parts), REF_SR)
+
+    # ---- one voice from the clean parts of several sources
     def analyze_sources(self, sources, target=18.0, skip_other_speakers=True, skip_music=True,
                         progress=None):
-        """sources: [{"path": file, "weight": number}] (audio, video or a saved voice's file).
+        """sources: [{"path": file, "weight": number, "speaker": person id or "all" (default: 0),
+        "people": None (work it out) or how many people talk in it}].
 
-        Returns (pieces, notes). Each piece: {"src": index, "name", "s", "e" (seconds), "score", "why",
-        "use": bool}. Pieces the picker chose come first (in voice order) with use=True,
-        then the rest, best first, with use=False.
+        Each source is split by who is talking; only the chosen person is used.
+        Returns (pieces, notes, people). Each piece: {"src": index, "name", "s", "e" (seconds), "score",
+        "why", "use": bool, "spk"}. Pieces the picker chose come first (in voice order) with use=True,
+        then the rest of the chosen people's pieces, best first, with use=False.
+        people: per source, the list of people found (see who_talks).
         """
         import audiofx
 
         say = progress or (lambda m: None)
         self._src_audio = {}
-        scored, notes = [], []
+        scored, notes, people = [], [], []
         for i, src in enumerate(sources):
             path = Path(src["path"])
-            say(f"Reading {path.name} ({i + 1} of {len(sources)})…")
-            y, wav, note = load_voice_source(path, REF_SR, tmp_name=f"combine_{i}.wav")
-            if wav:
-                Path(wav).unlink(missing_ok=True)
-            if note:
-                notes.append(note)
-            self._src_audio[i] = y.astype(np.float32)
-            say(f"Finding clean parts in {path.name}…")
-            regs = audiofx.score_regions(self._src_audio[i], REF_SR, skip_other_speakers, skip_music)
-            if not regs and len(y) >= REF_SR * 0.8:  # short clip with no pauses: use it whole
-                regs = [{"s": 0, "e": len(y), "score": 0.0, "why": ""}]
+            if len(sources) > 1:
+                say(f"Looking at {path.name} ({i + 1} of {len(sources)})…")
+            info = self.who_talks(path, skip_music, progress, people=src.get("people"))
+            if info["note"]:
+                notes.append(info["note"])
+            self._src_audio[i] = info["y"]
+            people.append(info["speakers"])
+            want = src.get("speaker", 0)
+            if want != "all" and want not in [p["id"] for p in info["speakers"]]:
+                want = 0
+            regs = [dict(r) for r in info["regions"] if want == "all" or r.get("spk", 0) == want]
+            if want == "all" and skip_other_speakers and len(info["speakers"]) > 1:
+                for r in regs:  # everyone wanted, but still prefer the main person a little
+                    if r.get("spk", 0) != 0:
+                        r["score"] -= 5
             scored.append({"regions": regs, "weight": src.get("weight", 1.0)})
         if not any(sc["regions"] for sc in scored):
             raise ValueError("No usable speech found in those files.")
@@ -723,9 +861,10 @@ class Engine:
         rest.sort(key=lambda t: t[1]["score"], reverse=True)
 
         def piece(i, r, use):
-            return {"src": i, "name": sources[i].get("title") or Path(sources[i]["path"]).name, "s": r["s"] / REF_SR, "e": r["e"] / REF_SR,
-                    "score": round(r["score"], 1), "why": r.get("why", ""), "use": use}
-        return [piece(i, r, True) for i, r in chosen] + [piece(i, r, False) for i, r in rest], notes
+            return {"src": i, "name": sources[i].get("title") or Path(sources[i]["path"]).name,
+                    "s": r["s"] / REF_SR, "e": r["e"] / REF_SR, "score": round(r["score"], 1),
+                    "why": r.get("why", ""), "use": use, "spk": r.get("spk", 0)}
+        return [piece(i, r, True) for i, r in chosen] + [piece(i, r, False) for i, r in rest], notes, people
 
     def piece_audio(self, piece):
         y = self._src_audio[piece["src"]]
