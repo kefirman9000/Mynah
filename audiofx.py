@@ -430,15 +430,25 @@ def median_f0(y, sr, max_seconds=60):
     return st[0] if st else None
 
 
-def f0_track(y, sr, hop=256):
-    """Pitch per frame (Hz, 0 where unvoiced or quiet) with the frame hop."""
+def f0_track(y, sr, hop=256, median=None):
+    """Pitch per frame (Hz, 0 where unvoiced or quiet) with the frame hop. Octave slips (a frame read
+    at half or double the real pitch, common in real speech) are folded back next to the usual pitch."""
     import librosa
     y = np.asarray(y, dtype=np.float32).reshape(-1)
     f0 = librosa.yin(y, fmin=60, fmax=500, sr=sr, frame_length=1024, hop_length=hop)
     rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=hop)[0][: len(f0)]
     f0 = f0[: len(rms)]
     loud = rms > max(float(np.percentile(rms, 90)) * 0.25, 1e-4)
-    return np.where(loud & (f0 > 62) & (f0 < 490), f0, 0.0)
+    f0 = np.where(loud & (f0 > 62) & (f0 < 490), f0, 0.0)
+    med = median
+    if med is None:
+        v = f0[f0 > 0]
+        med = float(np.median(v)) if len(v) else None
+    if med:
+        for _ in range(2):
+            f0 = np.where((f0 > 0) & (f0 > med * 1.6), f0 / 2, f0)
+            f0 = np.where((f0 > 0) & (f0 < med / 1.6), f0 * 2, f0)
+    return f0
 
 
 def f0_stats(y, sr, max_seconds=60):
@@ -450,12 +460,13 @@ def f0_stats(y, sr, max_seconds=60):
         y = np.concatenate([y[i:i + n] for i in range(0, len(y) - n, step)][:6])
     if len(y) < sr * 0.3:
         return None
-    hop = 256
-    f0 = librosa.yin(y, fmin=60, fmax=500, sr=sr, frame_length=1024, hop_length=hop)
-    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=hop)[0][: len(f0)]
-    f0 = f0[: len(rms)]
-    loud = rms > max(float(np.percentile(rms, 90)) * 0.25, 1e-4)
-    good = f0[loud & (f0 > 62) & (f0 < 490)]
+    if len(y) > 30 * sr:  # pyin is careful but slow: 30 s from across the clip is plenty
+        n, k = int(5 * sr), 6
+        step = max(1, (len(y) - n) // k)
+        y = np.concatenate([y[i:i + n] for i in range(0, len(y) - n + 1, step)][:k])
+    ys = librosa.resample(y, orig_sr=sr, target_sr=16000) if sr != 16000 else y
+    f0, vflag, vprob = librosa.pyin(ys, fmin=60, fmax=500, sr=16000, frame_length=1024, hop_length=160)
+    good = f0[np.asarray(vflag, bool) & (np.asarray(vprob) > 0.5) & np.isfinite(f0)]
     if len(good) < 20:
         return None
     med = float(np.median(good))
@@ -464,7 +475,7 @@ def f0_stats(y, sr, max_seconds=60):
     return med, spread
 
 
-def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0):
+def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0):
     """Pitch-synchronous pitch change that keeps the voice's own tone (formants) and timing.
 
     semis: move the whole voice up/down; factor: how much the pitch moves around its usual
@@ -473,10 +484,10 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0):
     the throat and mouth sound stays put and only the pitch changes (no chipmunk, no warble).
     """
     y = np.asarray(y, dtype=np.float32).reshape(-1)
-    if (abs(semis) < 0.05 and abs(factor - 1) < 0.03) or len(y) < sr // 4:
+    if (abs(semis) < 0.05 and abs(factor - 1) < 0.03 and abs(stretch - 1) < 0.005) or len(y) < sr // 4:
         return y
     hop = 128
-    track = f0_track(y, sr, hop)
+    track = f0_track(y, sr, hop, median)
     voiced = track[track > 0]
     if len(voiced) < 10:
         return y
@@ -510,11 +521,13 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0):
             marks.append(t); periods.append(unv); voiced_m.append(False)
             t += unv
     marks, periods = np.array(marks), np.array(periods)
-    out = np.zeros(n + 2 * sr, np.float32)
-    wsum = np.zeros(n + 2 * sr, np.float32)
-    ts, k = float(marks[0]), 0
-    while ts < n:
-        while k + 1 < len(marks) and abs(marks[k + 1] - ts) < abs(marks[k] - ts):
+    n_out = int(round(n * stretch))
+    out = np.zeros(n_out + 2 * sr, np.float32)
+    wsum = np.zeros(n_out + 2 * sr, np.float32)
+    ts, k = float(marks[0]) * stretch, 0
+    while ts < n_out:
+        ta = ts / stretch   # where in the original this moment comes from
+        while k + 1 < len(marks) and abs(marks[k + 1] - ta) < abs(marks[k] - ta):
             k += 1
         m, p = int(marks[k]), int(periods[k])
         if voiced_m[k]:
@@ -533,12 +546,27 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0):
                 out[o:o + len(g)] += g
                 wsum[o:o + len(g)] += w
         ts += max(8.0, step)
-    res = out[:n] / np.maximum(wsum[:n], 0.25)
+    res = out[:n_out] / np.maximum(wsum[:n_out], 0.25)
     # keep the overall level
     pk_in, pk_out = float(np.max(np.abs(y))), float(np.max(np.abs(res)))
     if pk_out > 1e-6:
         res *= min(pk_in / pk_out * 1.05, 4.0)
     return res.astype(np.float32)
+
+
+def body_shift(y, sr, amount):
+    """Make the voice sound bigger (amount < 0) or smaller (> 0) without changing its pitch or timing:
+    the whole sound is moved (pitch and tone together), then the pitch alone is moved back.
+    amount is in semitones of tone (about -6..6)."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if abs(amount) < 0.1 or len(y) < sr // 4:
+        return y
+    a = 2 ** (amount / 12)
+    moved = librosa.resample(y, orig_sr=sr, target_sr=int(round(sr / a)))   # played at sr: everything ×a, shorter
+    back = psola(moved, sr, semis=-amount, stretch=len(y) / max(1, len(moved)))
+    back = back[: len(y)]
+    return np.pad(back, (0, len(y) - len(back))).astype(np.float32)
 
 
 def scale_intonation(y, sr, factor, median=None):

@@ -1005,6 +1005,8 @@ class ConvertScreen(ctk.CTkFrame):
                      "the saved file in a second, without converting again.", wrap=480, expand=True)
         self.knobs = {}
         self._knob(k, "pitch", "🎚  Pitch", -12, 12, 24, 0, lambda v: f"{v:+.0f}" if round(v) else "0")
+        self._knob(k, "body", "🫁  Body", -6, 6, 24, 0,
+                   lambda v: "bigger" if v > 0.2 else ("smaller" if v < -0.2 else "as is"))
         self._knob(k, "tone", "🌗  Tone", -5, 5, 20, 0,
                    lambda v: "deeper" if v < -0.2 else ("brighter" if v > 0.2 else "even"))
         self._knob(k, "strength", "🎭  Voice strength", 0, 100, 20, 100, lambda v: f"{v:.0f}%")
@@ -1027,12 +1029,14 @@ class ConvertScreen(ctk.CTkFrame):
         ctk.CTkCheckBox(k, text="🎯  Match the voice's natural pitch",
                         variable=self.match_var, font=f["body"], text_color=TEXT,
                         command=lambda: save_settings(vc_match_pitch=bool(self.match_var.get()))).pack(anchor="w", pady=2)
+        self._knob(k, "match_amt", "🎯  Match amount", 0, 100, 20, 75, lambda v: f"{v:.0f}%")
         self.style_var = tk.BooleanVar(value=app.settings.get("vc_match_style", False))
         ctk.CTkCheckBox(k, text="🗣  Match the voice's intonation too",
                         variable=self.style_var, font=f["body"], text_color=TEXT,
                         command=lambda: save_settings(vc_match_style=bool(self.style_var.get()))).pack(anchor="w", pady=2)
         ctk.CTkLabel(k, text="Moves the speech to the new voice's usual pitch first (a deep voice stays deep, a high "
-                             "voice stays high), so it sounds more like that voice. Pitch above fine-tunes it. Intonation: makes the "
+                             "voice stays high). Match amount: how far it goes (about 75% sounds most natural; lower it if the voice sounds "
+                             "mousey or cartoonish). Body: bigger or smaller without changing the pitch. Intonation: makes the "
                              "pitch move as much as the new voice's does (livelier or flatter).",
                      font=f["small"], text_color=MUTED, justify="left", anchor="w", wraplength=460).pack(fill="x", padx=(28, 0))
         ctk.CTkCheckBox(k, text="🧹  Clean up background noise first (needs a new CONVERT)",

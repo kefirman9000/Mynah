@@ -1046,7 +1046,7 @@ class Engine:
         return out
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
-                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False,
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0,
                    "people": None, "people_n": None}
     # people: None = change every voice to the chosen voice; or {"0": "Voice", "1": "" (keep as is), …}
     # for the people found by who_talks (people_n: how many people, None = work it out).
@@ -1185,8 +1185,13 @@ class Engine:
         out, ref = memo[voice], self.voice_pitch(voice)
         if not out or not ref:
             return None
-        semis = float(np.clip(12 * np.log2(ref[0] / out[0]), -12, 12)) if o["match"] else 0.0
+        amt = max(0.0, min(1.0, float(o.get("match_amt", 75)) / 100))
+        # most of the way is usually best: the voice changer already moved the voice's tone, and the
+        # last few semitones are where a voice starts to sound cartoonish (mousey or boomy)
+        semis = float(np.clip(12 * np.log2(ref[0] / out[0]), -12, 12)) * amt if o["match"] else 0.0
+        semis = float(np.clip(semis, -9, 9))
         factor = float(np.clip(ref[1] / out[1], 0.5, 2.0)) if o["style"] and out[1] > 0.3 else 1.0
+        factor = 1 + (factor - 1) * amt
         if abs(semis) < 0.4:
             semis = 0.0
         if abs(factor - 1) < 0.08:
@@ -1225,8 +1230,10 @@ class Engine:
             m = self._vc_pitch_plan(c, o)
             if m:
                 v = audiofx.psola(v, sr, m["semis"], m["factor"], m["median"])[: b - a]
-        if abs(o["pitch"]) > 0.01:
-            v = audiofx.speed_pitch(v, sr, 1.0, o["pitch"])[: b - a]
+        if abs(o["pitch"]) > 0.01:   # the Pitch knob: pitch only, the voice's tone stays (no chipmunk)
+            v = audiofx.psola(v, sr, float(o["pitch"]))[: b - a]
+        if abs(float(o.get("body", 0))) > 0.05:   # Body: bigger (+) or smaller (-), the pitch stays
+            v = audiofx.body_shift(v, sr, -float(o["body"]))[: b - a]
         if abs(o["tone"]) > 0.01:  # - deeper (more low end, softer highs)  + brighter
             t = float(o["tone"])
             v = audiofx.eq(v, sr, [("low", 220, -1.6 * t), ("high", 3200, 1.6 * t)])

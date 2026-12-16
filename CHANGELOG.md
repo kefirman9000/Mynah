@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.12.1
+- 🎭 Voice changer: fixes for a "mousey" (small, cartoonish) voice:
+  - The pitch is measured much more carefully. Real speech often fooled the old measurement into reading a voice an octave too low, which made Match the natural pitch push it up to 12 semitones too high.
+  - **🎯 Match amount** (default 75%): how far the voice is moved toward the new voice's natural pitch. Most of the way usually sounds most natural, and the jump is capped at 9 semitones.
+  - **🫁 Body** knob: makes the new voice bigger (+) or smaller (−) without changing its pitch. Turn it up if a voice sounds mousey or thin.
+  - The **Pitch** knob now changes only the pitch and keeps the voice's tone (no chipmunk at +, no monster at −).
+
 ## 1.12.0
 - 🎭 Voice changer: **👥 Voices in this clip**. Press **🔍 Find voices** and Mynah lists each person talking (how long they talk, with a ▶ to hear them). For each person, pick **→ the new voice**, **Keep as is**, or any of your voices, so you can change one person in an interview and leave the other alone, or give everyone their own voice. **People** (Auto, 1–5) fixes the count if Mynah guesses wrong. Untouched people keep their original sound, and the changed parts are matched to the clip's loudness and blended in smoothly. Without Find voices, everyone is changed as before. Batch convert changes everyone.
 - Fix: **🎯 Match the natural pitch** garbled the voice and added noise, because the clip was pitch-shifted *before* the voice changer with a shifter that also moved the voice's tone. Now the clip goes in untouched, and the *new* voice is moved afterwards with a pitch shifter that keeps its tone (pitch-synchronous). Only the pitch that's still missing is moved, since the voice changer often gets part of the way. Intonation matching works the same way.
