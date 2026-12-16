@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.1
+- Live mic: effect buttons right in the live panel (Robot, Demon, Monster, Orc, Goblin, Giant, Chipmunk, Alien, Ghost, Cyborg, Walkie-talkie, Radio, Phone, Megaphone, Cave, Retro). If the live voice has no effect, the panel says so (you sounded just like yourself).
+- **🎧 Hear what they hear**: records 4 seconds of exactly what goes out and plays it back. While you talk your own head carries your real voice, which hides the effect, so this is the way to check.
+- Live voices sound more like the presets: **Growl** (an octave below) now works live, and **Body** (bigger or smaller) is imitated live.
+
 ## 1.10.0
 - New top bar: **🔊 Speak**, **🧬 Merge voices**, **🎭 Voice changer**, **🎛 Sound board** and **🎙 Live mic** are big buttons along the top, always one click away. The one you're on is highlighted. (Merge and Voice changer moved there from the voice row.)
 - 🎛 **Sound board** (opens in its own window): grunts, laughs, yells, screams, moans and 36 sounds in all, with your Mynah voices or a built-in synth voice. It's the same Sound board as the AI Coding Manager's:
