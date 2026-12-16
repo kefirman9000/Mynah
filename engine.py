@@ -1155,7 +1155,7 @@ class Engine:
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
                    "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 60.0, "crisp": 15.0, "likeness": 70.0,
                    "passes": 1, "model": "Chatterbox", "steps": 30, "singing": False,
-                   "keep_bg": False, "bg_level": 0.0,
+                   "keep_bg": False, "bg_level": 0.0, "draft": False, "fp16": True,
                    "people": None, "people_n": None}
     # people: None = change every voice to the chosen voice; or {"0": "Voice", "1": "" (keep as is), …}
     # for the people found by who_talks (people_n: how many people, None = work it out).
@@ -1181,6 +1181,17 @@ class Engine:
         memo = self.__dict__.setdefault("_sep_memo", {})
         if key in memo:
             return memo[key]
+        # kept on disk too, so the same clip tomorrow skips this step
+        import hashlib
+        disk = TEMP_DIR / "separated" / (hashlib.sha1(repr((key, src.stat().st_size if src.exists() else 0))
+                                                     .encode()).hexdigest()[:20] + ".npz")
+        if disk.exists():
+            try:
+                z = np.load(disk)
+                memo[key] = (z["voc"].astype(np.float32), z["bg"].astype(np.float32))
+                return memo[key]
+            except Exception:  # noqa: BLE001
+                disk.unlink(missing_ok=True)
         if not separation_installed():
             install_separation(say)
         from demucs.apply import apply_model
@@ -1215,6 +1226,14 @@ class Engine:
         if len(memo) > 2:
             memo.clear()
         memo[key] = (voc, bg)
+        try:
+            disk.parent.mkdir(parents=True, exist_ok=True)
+            old = sorted(disk.parent.glob("*.npz"), key=lambda f: f.stat().st_mtime)
+            for f in old[:-9]:   # keep the last 10 clips
+                f.unlink(missing_ok=True)
+            np.savez(disk, voc=voc.astype(np.float16), bg=bg.astype(np.float16))
+        except OSError:
+            pass
         return voc, bg
 
     def _seedvc(self, say):
@@ -1273,7 +1292,7 @@ class Engine:
         return memo[key]
 
     def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False, people=None, people_n=None,
-                passes=1, model="Chatterbox", steps=30, singing=False, keep_bg=False):
+                passes=1, model="Chatterbox", steps=30, singing=False, keep_bg=False, draft=False, fp16=True):
         """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
 
         Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
@@ -1288,11 +1307,14 @@ class Engine:
         if model != "Seed-VC":
             steps, singing = 0, False
         steps, singing = int(steps), bool(singing) and model == "Seed-VC"
+        if draft:   # quick test quality: fewer model steps, one pass
+            passes = 1
+        t_start = time.time()
         src = Path(src)
         mtime = src.stat().st_mtime if src.exists() else 0
         key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
                bool(clean), start, end, json.dumps(people, sort_keys=True), people_n, int(passes),
-               model, int(steps), bool(singing), bool(keep_bg))
+               model, int(steps), bool(singing), bool(keep_bg), bool(draft))
         cache = getattr(self, "_vc_cache", None)
         if cache and cache["key"] == key:
             return cache
@@ -1361,8 +1383,14 @@ class Engine:
         for k, (s, e, to) in enumerate(chunks):
             if stop():
                 raise InterruptedError("Stopped.")
+            left = ""
+            if k >= 2:   # time left, from how fast the parts so far went
+                done_s = sum(e0 - s0 for s0, e0, _t in chunks[:k]) / REF_SR
+                rest_s = sum(e0 - s0 for s0, e0, _t in chunks[k:]) / REF_SR
+                eta = (time.time() - t_start) / max(done_s, 0.1) * rest_s
+                left = f" · about {fmt_secs(eta)} left" if eta >= 5 else ""
             say(f"Changing the voice… part {k + 1} of {len(chunks)} "
-                + (f"(→ {to}) " if people else f"({fmt_secs((s - a) / REF_SR)} of {fmt_secs((b - a) / REF_SR)})"))
+                + (f"(→ {to})" if people else f"({fmt_secs((s - a) / REF_SR)} of {fmt_secs((b - a) / REF_SR)})") + left)
             sf.write(piece_in, voice_in[s:e], REF_SR)
             res = None
             for pas in range(max(1, int(passes))):
@@ -1375,12 +1403,13 @@ class Engine:
                         ref_wav = TEMP_DIR / f"seed_ref_{len(seed_refs)}.wav"
                         sf.write(ref_wav, self.voice_audio(to)[: REF_SR * 25], REF_SR)
                         seed_refs[to] = ref_wav
-                    got, gsr = sw.convert(piece_in, ref_wav, TEMP_DIR / "seed_out.wav", steps, 0.7, singing)
+                    got, gsr = sw.convert(piece_in, ref_wav, TEMP_DIR / "seed_out.wav", min(steps, 10) if draft else steps,
+                                          0.7, singing)
                     res = librosa.resample(got, orig_sr=gsr, target_sr=REF_SR) if gsr != REF_SR else got
                 else:
                     with self.lock:
                         self._vc_target(vc, to)  # the voice server may have used the model in between
-                        res = vc.generate(str(piece_in))
+                        res = self._vc_generate(vc, piece_in, 5 if draft else 10, fp16)
                     res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
                                      dtype=np.float32).reshape(-1)
             n = e - s
@@ -1390,6 +1419,10 @@ class Engine:
                 res[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
                 res[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
             raw[s:e] += res
+        took = time.time() - t_start
+        secs = sum(e - s for s, e, _t in chunks) / REF_SR
+        if secs > 5 and took > 0:
+            self.__dict__.setdefault("_vc_speed", {})[(model, bool(draft))] = secs * max(1, int(passes)) / took
         self._vc_cache = {"key": key, "orig": y, "voice_in": voice_in, "raw": raw, "a": a, "b": b,
                           "src": str(src), "voice": voice, "mask": mask, "spans": spans,
                           "bg": bg, "full": full}
@@ -1400,7 +1433,65 @@ class Engine:
         """The options that need a new conversion (the rest are quick knobs)."""
         seed = o["model"] == "Seed-VC"
         return (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"]), o["model"],
-                int(o["steps"]) if seed else 0, bool(o["singing"]) and seed, bool(o["keep_bg"]))
+                int(o["steps"]) if seed else 0, bool(o["singing"]) and seed, bool(o["keep_bg"]), bool(o["draft"]))
+
+    @staticmethod
+    def _vc_track(c, s0, e0, median):
+        """The new voice's pitch per moment for samples s0..e0, worked out once per conversion."""
+        import audiofx
+        memo = c.setdefault("tracks", {})
+        if (s0, e0) not in memo:
+            if len(memo) > 64:
+                memo.clear()
+            memo[(s0, e0)] = audiofx.f0_track(c["raw"][s0:e0], REF_SR, 128, median)
+        return memo[(s0, e0)]
+
+    def _vc_generate(self, vc, piece, steps=10, fp16=True):
+        """Chatterbox's voice changer with a choice of model steps (10 = its normal, 5 = draft) and, on an
+        Nvidia card, half-precision (faster). Same steps as vc.generate, including its watermark."""
+        import librosa
+        import torch
+        try:
+            from chatterbox.models.s3tokenizer import S3_SR
+        except Exception:  # noqa: BLE001
+            S3_SR = 16000
+        dev = str(getattr(vc, "device", "cpu"))
+        try:
+            with torch.inference_mode():
+                a16, _ = librosa.load(str(piece), sr=S3_SR)
+                a16 = torch.from_numpy(a16).float().to(vc.device)[None, ]
+                tokens, _ = vc.s3gen.tokenizer(a16)
+                use_half = fp16 and dev.startswith("cuda")
+                with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_half):
+                    wav, _ = vc.s3gen.inference(speech_tokens=tokens, ref_dict=vc.ref_dict, n_cfm_timesteps=int(steps))
+                wav = wav.float().squeeze(0).detach().cpu().numpy()
+                if use_half and not np.isfinite(wav).all():   # half-precision went wrong: do it again properly
+                    wav, _ = vc.s3gen.inference(speech_tokens=tokens, ref_dict=vc.ref_dict, n_cfm_timesteps=int(steps))
+                    wav = wav.float().squeeze(0).detach().cpu().numpy()
+                wav = vc.watermarker.apply_watermark(wav, sample_rate=vc.sr)
+            return wav
+        except (TypeError, AttributeError):   # an older Chatterbox without the step setting
+            return vc.generate(str(piece))
+
+    def vc_estimate(self, seconds, model, draft):
+        """Rough minutes for converting `seconds` of speech, from how fast the last conversions went."""
+        sp = self.__dict__.get("_vc_speed", {}).get((model, bool(draft)))
+        if not sp:
+            return None
+        return seconds / sp / 60
+
+    def vc_warm(self, model):
+        """Load the voice changer ahead of time (when the voice changer screen opens)."""
+        try:
+            if model == "Seed-VC":
+                if seedvc_installed():
+                    self._seedvc(lambda m: None)
+            else:
+                with self.lock:
+                    self._voice_changer(lambda m: None)
+        except Exception:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
 
     def _vc_pitch_plan(self, c, o, voice=None, parts=None):
         """How to move the new voice to the target's natural pitch / intonation (measured once per conversion).
@@ -1478,11 +1569,13 @@ class Engine:
                 for s0, e0 in parts:
                     s1, e1 = max(a, s0), min(b, e0)
                     if e1 - s1 > 64:
-                        v[s1 - a:e1 - a] = audiofx.psola(v[s1 - a:e1 - a], sr, m["semis"], m["factor"], m["median"])[: e1 - s1]
+                        v[s1 - a:e1 - a] = audiofx.psola(v[s1 - a:e1 - a], sr, m["semis"], m["factor"], m["median"],
+                                                         track=self._vc_track(c, s1, e1, m["median"]))[: e1 - s1]
         elif o["match"] or o["style"]:
             m = self._vc_pitch_plan(c, o)
             if m:
-                v = audiofx.psola(v, sr, m["semis"], m["factor"], m["median"])[: b - a]
+                v = audiofx.psola(v, sr, m["semis"], m["factor"], m["median"],
+                                  track=self._vc_track(c, a, b, m["median"]))[: b - a]
         if abs(o["pitch"]) > 0.01:   # the Pitch knob: pitch only, the voice's tone stays (no chipmunk)
             v = audiofx.psola(v, sr, float(o["pitch"]))[: b - a]
         if abs(float(o.get("body", 0))) > 0.05:   # Body: bigger (+) or smaller (-), the pitch stays
@@ -1583,7 +1676,7 @@ class Engine:
             raise ValueError(f"Voice “{voice}” is missing.")
         c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, people=o["people"], people_n=o["people_n"],
                          passes=o["passes"], model=o["model"], steps=o["steps"], singing=o["singing"],
-                         keep_bg=o["keep_bg"])
+                         keep_bg=o["keep_bg"], draft=o["draft"], fp16=o["fp16"])
         say("Adding the finishing touches…")
         out = self._vc_render(c, o)
         return self._vc_save(c, out, out_kind, fmt, say)
@@ -1642,7 +1735,7 @@ class Engine:
             raise ValueError("Convert a clip first.")
         o = {**self.VC_DEFAULTS, **(opts or {})}
         if (bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8]
-                or self._vc_key_tail(o) != tuple(c["key"][8:15])):
+                or self._vc_key_tail(o) != tuple(c["key"][8:16])):
             raise ValueError("Clean-up, who gets changed, the model, the extra pass, keeping the background and the "
                              "part to change need a new CONVERT.")
         out = self._vc_render(c, o)
@@ -1652,7 +1745,7 @@ class Engine:
 
     def preview_convert(self, src, voice, opts=None, seconds=10.0, progress=None, should_stop=None):
         """Convert just a few seconds (from the start of the part to change) to try settings."""
-        o = {**self.VC_DEFAULTS, **(opts or {})}
+        o = {**self.VC_DEFAULTS, **(opts or {}), "draft": True}   # ▶ Try it is always quick
         say = progress or (lambda m: None)
         src = str(Path(src))
         mtime = Path(src).stat().st_mtime if Path(src).exists() else 0
@@ -1662,7 +1755,8 @@ class Engine:
                 return False
             if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
                 return False
-            return (c["key"][5] == bool(o["clean"]) and tuple(c["key"][8:15]) == self._vc_key_tail(o)
+            # a final-quality conversion is fine for a quick preview too
+            return (c["key"][5] == bool(o["clean"]) and tuple(c["key"][8:15]) == self._vc_key_tail(o)[:7]
                     and (partial or c["key"][6:8] == (o["start"], o["end"])))
         c = getattr(self, "_vc_cache", None)
         if not fits(c, False):
@@ -1676,7 +1770,7 @@ class Engine:
                 full = getattr(self, "_vc_cache", None)
                 c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, people=o["people"], people_n=o["people_n"],
                                  passes=o["passes"], model=o["model"], steps=o["steps"], singing=o["singing"],
-                                 keep_bg=o["keep_bg"])
+                                 keep_bg=o["keep_bg"], draft=True, fp16=o["fp16"])
                 self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
                 self._vc_preview_cache = c
         nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)

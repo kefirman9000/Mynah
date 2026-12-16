@@ -475,7 +475,17 @@ def f0_stats(y, sr, max_seconds=60):
     return med, spread
 
 
-def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0):
+_HANN = {}
+
+
+def _hann(n):
+    w = _HANN.get(n)
+    if w is None:
+        w = _HANN[n] = np.hanning(n).astype(np.float32)
+    return w
+
+
+def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0, track=None):
     """Pitch-synchronous pitch change that keeps the voice's own tone (formants) and timing.
 
     semis: move the whole voice up/down; factor: how much the pitch moves around its usual
@@ -487,7 +497,8 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0
     if (abs(semis) < 0.05 and abs(factor - 1) < 0.03 and abs(stretch - 1) < 0.005) or len(y) < sr // 4:
         return y
     hop = 128
-    track = f0_track(y, sr, hop, median)
+    if track is None:   # (the voice changer screen passes a remembered one, so Apply is quick)
+        track = f0_track(y, sr, hop, median)
     voiced = track[track > 0]
     if len(voiced) < 10:
         return y
@@ -539,7 +550,7 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0
             step = p
         a, b = m - p, m + p
         if a >= 0 and b <= n:
-            w = np.hanning(b - a).astype(np.float32)
+            w = _hann(b - a)
             g = y[a:b] * w
             o = int(round(ts)) - p
             if o >= 0:

@@ -1012,6 +1012,15 @@ class ConvertScreen(ctk.CTkFrame):
         self.model_var = tk.StringVar(value=app.settings.get("vc_model", "Chatterbox"))
         ctk.CTkSegmentedButton(mrow, values=list(VC_MODELS), variable=self.model_var, command=self._model_changed,
                                font=f["small"]).pack(side="left", padx=8)
+        qrow = ctk.CTkFrame(k, fg_color="transparent")
+        qrow.pack(fill="x", pady=(0, 4))
+        ctk.CTkLabel(qrow, text="⚡  Speed", width=140, anchor="w", font=f["body"], text_color=TEXT).pack(side="left")
+        self.quality_var = tk.StringVar(value=app.settings.get("vc_quality", "Final (best)"))
+        ctk.CTkSegmentedButton(qrow, values=["Draft (fast)", "Final (best)"], variable=self.quality_var,
+                               command=lambda v: save_settings(vc_quality=v), font=f["small"]).pack(side="left", padx=8)
+        self.fp16_var = tk.BooleanVar(value=app.settings.get("vc_fp16", True))
+        ctk.CTkCheckBox(qrow, text="Half-precision (faster on Nvidia)", variable=self.fp16_var, font=f["small"],
+                        text_color=TEXT, command=lambda: save_settings(vc_fp16=bool(self.fp16_var.get()))).pack(side="left", padx=8)
         self.model_desc = ctk.CTkLabel(k, text="", font=f["small"], text_color=MUTED, justify="left", anchor="w",
                                        wraplength=460)
         self.model_desc.pack(fill="x", padx=(148, 0))
@@ -1162,7 +1171,8 @@ class ConvertScreen(ctk.CTkFrame):
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
         o["steps"] = int(round(o.get("steps", 30)))
-        o.update(model=self.model_var.get(), singing=bool(self.singing_var.get()), keep_bg=bool(self.bg_var.get()),
+        o.update(draft=self.quality_var.get().startswith("Draft"), fp16=bool(self.fp16_var.get()),
+                 model=self.model_var.get(), singing=bool(self.singing_var.get()), keep_bg=bool(self.bg_var.get()),
                  passes=2 if self.pass_var.get() else 1, people=self.people_opts(self.voice_var.get()), people_n=self._people_n() if self.people else None,
                  match=self.match_var.get(), style=self.style_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
                  even=self.loud_var.get())
@@ -1172,6 +1182,10 @@ class ConvertScreen(ctk.CTkFrame):
     def refresh(self):
         voices = Engine.list_voices()
         self.voice_menu.configure(values=voices or ["(no voices yet)"])
+        if self.app.engine.ready and self.app.engine.device == "cpu" and not self.result:
+            self.set_status("⚠ Mynah is using the processor, not a graphics card, so changing a voice is much slower "
+                            "(often 10–20×). If you have an Nvidia card, check that its driver is up to date and restart Mynah.",
+                            WARN_TEXT)
         cur = self.app.current_voice()
         if self.voice_var.get() not in voices:
             self.voice_var.set(cur if cur in voices else (voices[0] if voices else "(no voices yet)"))
@@ -2354,6 +2368,10 @@ class MainWindow(*_BASE):
             self._drop_targets(cs, cs.drop, cs.drop_title, cs.drop_sub)
         self.convert_screen.refresh()
         self._show_screen(self.convert_screen)
+        # load the voice changer now, so the first CONVERT doesn't wait for it
+        if self.engine.ready and not self.busy and not getattr(self, "_vc_warmed", False):
+            self._vc_warmed = True
+            threading.Thread(target=self.engine.vc_warm, args=(self.convert_screen.model_var.get(),), daemon=True).start()
 
     def on_call(self, fn):
         fn()
