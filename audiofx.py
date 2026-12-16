@@ -554,6 +554,142 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0
     return res.astype(np.float32)
 
 
+def clarity_match(conv, orig, sr, amount=0.6, mask=None, ref=None):
+    """Bring back brightness where the new voice went dull but the original was clear.
+
+    Both are in step (the voice changer keeps the timing), so every short moment the balance between
+    the body (300–1000 Hz) and each higher band is compared and the new voice's highs are raised (or
+    tamed) toward the original's balance. Smoothed over time; only on loud, voiced moments.
+    """
+    import librosa
+    conv = np.asarray(conv, dtype=np.float32).reshape(-1)
+    orig = np.asarray(orig, dtype=np.float32).reshape(-1)[: len(conv)]
+    if amount < 0.02 or len(conv) < sr // 4:
+        return conv
+    orig = np.pad(orig, (0, len(conv) - len(orig)))
+    n_fft, hop = 1024, 256
+    C = librosa.stft(conv, n_fft=n_fft, hop_length=hop)
+    O = librosa.stft(orig, n_fft=n_fft, hop_length=hop)
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    pc, po = np.abs(C) ** 2 + 1e-12, np.abs(O) ** 2 + 1e-12
+    body = (freqs >= 300) & (freqs < 1000)
+    edges = [1000, 1800, 2800, 4000, 5500, 7500, sr / 2]
+    bc, bo = pc[body].sum(0), po[body].sum(0)
+    loud = (10 * np.log10(bc) > np.percentile(10 * np.log10(bc), 60) - 25) & (10 * np.log10(bo) > np.percentile(10 * np.log10(bo), 60) - 25)
+    if mask is not None:
+        m = np.asarray(mask, dtype=np.float32)[: len(conv)]
+        mf = m[np.minimum(np.arange(C.shape[1]) * hop, len(m) - 1)] > 0.5
+        loud &= mf
+    shift = np.zeros(len(edges) - 1)
+    if ref is not None:
+        # follow the original's moment-to-moment brightness, but in the target voice's own colour
+        R = np.abs(librosa.stft(np.asarray(ref, dtype=np.float32), n_fft=n_fft, hop_length=hop)) ** 2 + 1e-12
+        rb = R[body].sum(0)
+        rl = 10 * np.log10(rb) > np.percentile(10 * np.log10(rb), 60) - 25
+        for i in range(len(edges) - 1):
+            band = (freqs >= edges[i]) & (freqs < edges[i + 1])
+            if band.any() and rl.any() and loud.any():
+                shift[i] = (np.mean(10 * np.log10(R[band].sum(0)[rl] / rb[rl]))
+                            - np.mean(10 * np.log10(po[band].sum(0)[loud] / bo[loud])))
+        shift = np.clip(shift, -9, 9)
+    gains_db = np.zeros((len(edges) - 1, C.shape[1]), np.float32)
+    for i in range(len(edges) - 1):
+        band = (freqs >= edges[i]) & (freqs < edges[i + 1])
+        if not band.any():
+            continue
+        rc = 10 * np.log10(pc[band].sum(0) / bc)   # how bright the new voice is here
+        ro = 10 * np.log10(po[band].sum(0) / bo) + shift[i]   # and the original (in the target's colour)
+        g = np.clip((ro - rc) * amount, -6, 12)
+        g = np.where(loud, g, 0)
+        k = 7   # about 70 ms: follows the speech, no fluttering
+        g = np.convolve(g, np.ones(k) / k, mode="same")
+        gains_db[i] = g
+    # per-bin gain, smooth across frequency (band centres, interpolated)
+    centres = np.array([(edges[i] + edges[i + 1]) / 2 for i in range(len(edges) - 1)])
+    xs = np.concatenate([[700], centres])
+    W = np.zeros((len(freqs), len(xs)), np.float32)   # linear interpolation weights, bins × points
+    for j, f in enumerate(freqs):
+        if f <= xs[0]:
+            continue
+        if f >= xs[-1]:
+            W[j, -1] = 1
+            continue
+        i = int(np.searchsorted(xs, f)) - 1
+        w = (f - xs[i]) / (xs[i + 1] - xs[i])
+        W[j, i], W[j, i + 1] = 1 - w, w
+    G = (10 ** ((W @ np.vstack([np.zeros((1, C.shape[1]), np.float32), gains_db])) / 20)).astype(np.float32)
+    out = librosa.istft(C * G, hop_length=hop, length=len(conv))
+    return out.astype(np.float32)
+
+
+THIRDS = [100, 125, 160, 200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000, 2500, 3150, 4000, 5000,
+          6300, 8000, 10000]
+
+
+def tone_colour(y, sr):
+    """A voice's long-term tone colour: level (dB) in third-octave bands on its louder, voiced
+    moments, relative to its average around 300–3000 Hz. None if there's too little sound."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if len(y) < sr // 2:
+        return None
+    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=512)) ** 2 + 1e-12
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    tot = S.sum(0)
+    db = 10 * np.log10(tot)
+    loud = db > np.percentile(db, 85) - 20
+    if loud.sum() < 10:
+        return None
+    m = S[:, loud].mean(1)
+    out = []
+    for c in THIRDS:
+        band = (freqs >= c / 2 ** (1 / 6)) & (freqs < c * 2 ** (1 / 6))
+        out.append(10 * np.log10(m[band].mean()) if band.any() and c < sr / 2 * 0.95 else np.nan)
+    out = np.array(out)
+    mid = [i for i, c in enumerate(THIRDS) if 300 <= c <= 3000 and np.isfinite(out[i])]
+    return out - np.mean(out[mid])
+
+
+def match_colour(y, sr, target, amount=0.7, mask=None, limit=9.0):
+    """Reshape a voice's long-term tone colour toward `target` (from tone_colour): a smooth EQ."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if amount < 0.02 or target is None:
+        return y
+    sel = y if mask is None else y[np.asarray(mask)[: len(y)] > 0.5]
+    mine = tone_colour(sel, sr)
+    if mine is None:
+        return y
+    d = np.where(np.isfinite(target) & np.isfinite(mine), target - mine, 0.0)
+    d = np.convolve(np.pad(d, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")   # smooth: no sharp notches
+    d = np.clip(d * amount, -limit, limit)
+    S = librosa.stft(y, n_fft=2048, hop_length=512)
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    gd = np.interp(np.log(np.maximum(freqs, 20)), np.log(THIRDS), d, left=d[0], right=d[-1])
+    out = librosa.istft(S * (10 ** (gd / 20))[:, None], hop_length=512, length=len(y)).astype(np.float32)
+    if mask is not None:
+        m = np.asarray(mask, dtype=np.float32)[: len(y)]
+        out = out * m + y * (1 - m)
+    return out
+
+
+def crisp_from(conv, orig, sr, amount=0.4, mask=None, cutoff=6500):
+    """Mix a little of the original's very top end (s, t, f, k, breath) into the new voice, in step.
+    Those sounds carry clarity but hardly any of who's speaking."""
+    conv = np.asarray(conv, dtype=np.float32).reshape(-1)
+    if amount < 0.02 or sr < 2 * cutoff + 1000:
+        return conv
+    orig = np.asarray(orig, dtype=np.float32).reshape(-1)[: len(conv)]
+    orig = np.pad(orig, (0, len(conv) - len(orig)))
+    hi = highpass(orig, sr, cutoff)
+    hi = highpass(hi, sr, cutoff)   # steeper
+    lc, lo = float(np.sqrt(np.mean(conv ** 2)) + 1e-9), float(np.sqrt(np.mean(orig ** 2)) + 1e-9)
+    hi = hi * (lc / lo) * amount * 1.4   # at the new voice's level
+    if mask is not None:
+        hi = hi * np.asarray(mask, dtype=np.float32)[: len(conv)]
+    return (conv + hi).astype(np.float32)
+
+
 def body_shift(y, sr, amount):
     """Make the voice sound bigger (amount < 0) or smaller (> 0) without changing its pitch or timing:
     the whole sound is moved (pitch and tone together), then the pitch alone is moved back.

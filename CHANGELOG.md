@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.13.0
+- 🎭 Voice changer: more like the new voice, and clearer:
+  - **🎯 Voice likeness** (default 70%): Mynah measures the new voice's own tone colour (from its recording) and reshapes the result to match it. This is often why a conversion still sounded like the original speaker. With several people re-voiced, each gets their own voice's colour.
+  - **🔁 Extra pass** (an option, remembered): runs the voice changer twice, so the voice moves further toward the new one. Takes twice as long; needs a new CONVERT.
+  - **✨ Clarity** (default 60%): where the new voice went dull or muffled but the original was clear, its brightness is brought back, following the original moment to moment (an "s" is bright, an "m" isn't) but in the new voice's colour, so it doesn't pull back toward the original.
+  - **🔪 Crisp consonants** (default 15%): a little of the original's very top end (s, t, f, k) for crispness. Keep it low if the result still sounds like the original.
+  - All of these work with 🔄 Apply knobs and ▶ Try it (no new CONVERT), except the extra pass.
+
 ## 1.12.1
 - 🎭 Voice changer: fixes for a "mousey" (small, cartoonish) voice:
   - The pitch is measured much more carefully. Real speech often fooled the old measurement into reading a voice an octave too low, which made Match the natural pitch push it up to 12 semitones too high.

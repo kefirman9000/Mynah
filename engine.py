@@ -1046,7 +1046,8 @@ class Engine:
         return out
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
-                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0,
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 60.0, "crisp": 15.0, "likeness": 70.0,
+                   "passes": 1,
                    "people": None, "people_n": None}
     # people: None = change every voice to the chosen voice; or {"0": "Voice", "1": "" (keep as is), …}
     # for the people found by who_talks (people_n: how many people, None = work it out).
@@ -1061,6 +1062,30 @@ class Engine:
         if getattr(y, "ndim", 1) > 1:
             y = y.mean(axis=1)
         return audiofx.voice_quality(y, sr)
+
+    def voice_audio(self, voice, sr=REF_SR):
+        """A saved voice's reference clip (mono, at sr), remembered. Merged voices: their main voice."""
+        import librosa
+        import soundfile as sf
+        parts = self.merge_parts(voice)
+        if parts:
+            voice = max(parts, key=lambda p: p.get("weight", 0))["voice"]
+        ref = self.reference_path(voice)
+        key = (str(ref), ref.stat().st_mtime if ref.exists() else 0, sr)
+        memo = self.__dict__.setdefault("_ref_audio", {})
+        if key not in memo:
+            y, rsr = sf.read(str(ref), dtype="float32", always_2d=False)
+            if getattr(y, "ndim", 1) > 1:
+                y = y.mean(axis=1)
+            memo[key] = librosa.resample(y, orig_sr=rsr, target_sr=sr) if rsr != sr else y
+        return memo[key]
+
+    def voice_colour(self, voice):
+        import audiofx
+        memo = self.__dict__.setdefault("_colour_memo", {})
+        if voice not in memo:
+            memo[voice] = audiofx.tone_colour(self.voice_audio(voice), REF_SR)
+        return memo[voice]
 
     def voice_f0(self, voice):
         st = self.voice_pitch(voice)
@@ -1081,7 +1106,8 @@ class Engine:
             memo[key] = audiofx.f0_stats(y, sr)
         return memo[key]
 
-    def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False, people=None, people_n=None):
+    def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False, people=None, people_n=None,
+                passes=1):
         """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
 
         Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
@@ -1096,7 +1122,7 @@ class Engine:
         src = Path(src)
         mtime = src.stat().st_mtime if src.exists() else 0
         key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
-               bool(clean), start, end, json.dumps(people, sort_keys=True), people_n)
+               bool(clean), start, end, json.dumps(people, sort_keys=True), people_n, int(passes))
         cache = getattr(self, "_vc_cache", None)
         if cache and cache["key"] == key:
             return cache
@@ -1155,11 +1181,15 @@ class Engine:
             say(f"Changing the voice… part {k + 1} of {len(chunks)} "
                 + (f"(→ {to}) " if people else f"({fmt_secs((s - a) / REF_SR)} of {fmt_secs((b - a) / REF_SR)})"))
             sf.write(piece_in, voice_in[s:e], REF_SR)
-            with self.lock:
-                self._vc_target(vc, to)  # the voice server may have used the model in between
-                res = vc.generate(str(piece_in))
-            res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
-                             dtype=np.float32).reshape(-1)
+            res = None
+            for pas in range(max(1, int(passes))):
+                if pas:   # an extra pass: the new voice through the voice changer again, closer to the target
+                    sf.write(piece_in, res, REF_SR)
+                with self.lock:
+                    self._vc_target(vc, to)  # the voice server may have used the model in between
+                    res = vc.generate(str(piece_in))
+                res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
+                                 dtype=np.float32).reshape(-1)
             n = e - s
             res = res[:n] if len(res) >= n else np.pad(res, (0, n - len(res)))
             fade = min(int(0.01 * REF_SR), n // 4)
@@ -1234,6 +1264,26 @@ class Engine:
             v = audiofx.psola(v, sr, float(o["pitch"]))[: b - a]
         if abs(float(o.get("body", 0))) > 0.05:   # Body: bigger (+) or smaller (-), the pitch stays
             v = audiofx.body_shift(v, sr, -float(o["body"]))[: b - a]
+        # Clarity: where the original was clear, the new voice is too (both are in step)
+        mk = c["mask"][a:b] if c.get("mask") is not None else None
+        voices_used = sorted({sp[2] for sp in c["spans"]}) if c.get("spans") else [c["voice"]]
+        # Voice likeness: the target voice's own tone colour (per voice when people get different voices)
+        if float(o.get("likeness", 0)) > 1:
+            for to in voices_used:
+                vm = None
+                if c.get("spans"):
+                    vm = np.zeros(b - a, np.float32)
+                    for s0, e0, t in c["spans"]:
+                        if t == to:
+                            vm[max(0, s0 - a):max(0, e0 - a)] = 1
+                    if not vm.any():
+                        continue
+                v = audiofx.match_colour(v, sr, self.voice_colour(to), float(o["likeness"]) / 100, vm)[: b - a]
+        if float(o.get("clarity", 0)) > 1:
+            ref = self.voice_audio(voices_used[0]) if len(voices_used) == 1 else None
+            v = audiofx.clarity_match(v, c["voice_in"][a:b], sr, float(o["clarity"]) / 100, mk, ref)[: b - a]
+        if float(o.get("crisp", 0)) > 1:
+            v = audiofx.crisp_from(v, c["voice_in"][a:b], sr, float(o["crisp"]) / 100, mk)[: b - a]
         if abs(o["tone"]) > 0.01:  # - deeper (more low end, softer highs)  + brighter
             t = float(o["tone"])
             v = audiofx.eq(v, sr, [("low", 220, -1.6 * t), ("high", 3200, 1.6 * t)])
@@ -1308,7 +1358,8 @@ class Engine:
         src = Path(src)
         if not self.reference_path(voice).exists():
             raise ValueError(f"Voice “{voice}” is missing.")
-        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, people=o["people"], people_n=o["people_n"])
+        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, people=o["people"], people_n=o["people_n"],
+                         passes=o["passes"])
         say("Adding the finishing touches…")
         out = self._vc_render(c, o)
         return self._vc_save(c, out, out_kind, fmt, say)
@@ -1367,8 +1418,8 @@ class Engine:
             raise ValueError("Convert a clip first.")
         o = {**self.VC_DEFAULTS, **(opts or {})}
         if (bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8]
-                or (json.dumps(o["people"], sort_keys=True), o["people_n"]) != c["key"][8:10]):
-            raise ValueError("Clean-up, who gets changed and the part to change need a new CONVERT.")
+                or (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"])) != c["key"][8:11]):
+            raise ValueError("Clean-up, who gets changed, the extra pass and the part to change need a new CONVERT.")
         out = self._vc_render(c, o)
         if replace and Path(replace).exists():
             Path(replace).unlink(missing_ok=True)
@@ -1386,7 +1437,7 @@ class Engine:
                 return False
             if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
                 return False
-            return (c["key"][5] == bool(o["clean"]) and c["key"][8:10] == (json.dumps(o["people"], sort_keys=True), o["people_n"])
+            return (c["key"][5] == bool(o["clean"]) and c["key"][8:11] == (json.dumps(o["people"], sort_keys=True), o["people_n"], int(o["passes"]))
                     and (partial or c["key"][6:8] == (o["start"], o["end"])))
         c = getattr(self, "_vc_cache", None)
         if not fits(c, False):
@@ -1398,7 +1449,8 @@ class Engine:
                 if o["end"] is not None:
                     end = min(o["end"], end)
                 full = getattr(self, "_vc_cache", None)
-                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, people=o["people"], people_n=o["people_n"])
+                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, people=o["people"], people_n=o["people_n"],
+                                 passes=o["passes"])
                 self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
                 self._vc_preview_cache = c
         nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)
