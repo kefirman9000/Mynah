@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.17.1
+- 🎭 Voice changer: fixed a muffled, robotic sound caused by **🌬 Breath & hiss** in 1.17.0. It ran a noise reducer over the words themselves, which smeared the voice. Now it never touches the words: it finds breaths, hiss and silence between words (quiet *and* noise-like), keeps the start and end of every word whole, and turns only those gaps down.
+- The click remover is gentler, so it no longer flattens the peaks of deep voices.
+
 ## 1.17.0
 - 🎭 Voice changer: fixes for a crushed, "clipping" sound and breathy noise:
   - **Safe loudness:** bringing the new voice up to level could push its peaks far into the limiter, which sounds crushed, like clipping. Now Mynah stops short of the loudness target instead of crushing the peaks (at most 4 dB of limiting), and automatic boosts are capped.

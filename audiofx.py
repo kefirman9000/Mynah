@@ -905,7 +905,7 @@ def smooth_limit(y, sr, ceiling_db=-1.5, lookahead_ms=6.0, release_ms=60.0):
     return np.clip(out, -ceiling, ceiling).astype(np.float32)  # only rounding leftovers reach this
 
 
-def declick(y, sr, k=4.0):
+def declick(y, sr, k=8.0):
     """Soften isolated spikes (clicks, pops) that stick far out above the sound around them."""
     from scipy.ndimage import maximum_filter1d, uniform_filter1d
     y = np.asarray(y, dtype=np.float32)
@@ -948,27 +948,31 @@ def safe_loudness(y, sr, target_lufs=-16.0, ceiling_db=-1.5, max_limit_db=4.0):
 
 
 def breath_hiss(y, sr, amount=0.5, mask=None):
-    """Less hiss and quieter breaths in a voice: noise reduction, then the quiet moments between words
-    (where breaths and hiss live) are turned down gently."""
-    from scipy.ndimage import uniform_filter1d
+    """Quieter breaths and hiss between words, without touching the voice itself.
+
+    The words are left alone (no noise reducer runs over them: that is what made voices muffled and
+    robotic). Hiss is taken out only using a sample of the quietest moments, gently, and the gaps between
+    words are turned down smoothly."""
+    from scipy.ndimage import uniform_filter1d, maximum_filter1d
     y = np.asarray(y, dtype=np.float32)
     if amount < 0.02 or len(y) < sr:
         return y
-    out = y
-    try:
-        import noisereduce as nr
-        out = np.asarray(nr.reduce_noise(y=y, sr=sr, stationary=False, prop_decrease=0.35 + 0.5 * amount),
-                         dtype=np.float32)[: len(y)]
-    except Exception:  # noqa: BLE001
-        pass
-    env = np.sqrt(np.maximum(uniform_filter1d(out * out, size=int(0.03 * sr), mode="nearest"), 0)) + 1e-7
-    db = 20 * np.log10(env)
+    import librosa
+    hop = int(0.01 * sr)
+    S = np.abs(librosa.stft(y, n_fft=1024, hop_length=hop)) + 1e-9
+    db = 20 * np.log10(np.sqrt((S ** 2).mean(0)) + 1e-9)
+    flat = np.exp(np.log(S[8:]).mean(0)) / S[8:].mean(0)   # near 1: noise (breath, hiss); low: voice
     speech = float(np.percentile(db, 90))
-    th = speech - 18 - 6 * (1 - amount)
-    # below the threshold: down by up to (10 + 20×amount) dB, smoothly
-    red = np.clip((th - db) / 10, 0, 1) * (10 + 20 * amount)
-    red = uniform_filter1d(red, size=int(0.04 * sr), mode="nearest")
-    out = out * (10 ** (-red / 20)).astype(np.float32)
+    th = speech - 10 - 8 * (1 - amount)
+    quiet = np.clip((th - db) / 6, 0, 1)
+    noisy = np.clip((flat - 0.25) / 0.2, 0, 1)
+    below = np.maximum(quiet * noisy, np.clip((th - 14 - db) / 6, 0, 1))   # breath/hiss, or just silence
+    # word edges stay whole: held off for 60 ms around anything that isn't breath or silence
+    below = -maximum_filter1d(-below, size=7)
+    below = uniform_filter1d(below, size=5, mode="nearest")
+    red_f = below * (8 + 16 * amount)
+    red = np.interp(np.arange(len(y)), np.arange(len(red_f)) * hop, red_f).astype(np.float32)
+    out = y * (10 ** (-red / 20)).astype(np.float32)
     if mask is not None:
         m = np.asarray(mask, dtype=np.float32)[: len(y)]
         out = out * m + y * (1 - m)
