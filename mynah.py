@@ -980,6 +980,24 @@ class ConvertScreen(ctk.CTkFrame):
         self.file_lbl = ctk.CTkLabel(b, text="No clip picked yet.", font=f["body"], text_color=MUTED, anchor="w",
                                      justify="left", wraplength=480)
         self.file_lbl.pack(fill="x", pady=(8, 0))
+        # who talks in the clip, and what each person becomes
+        self.people = None          # [{"id", "seconds", "share"}] once found
+        self.people_vars = {}       # person id -> StringVar (a voice name, NEW, or KEEP)
+        pv = ctk.CTkFrame(b, fg_color=SOFT, corner_radius=12)
+        pv.pack(fill="x", pady=(10, 0))
+        prow = ctk.CTkFrame(pv, fg_color="transparent")
+        prow.pack(fill="x", padx=10, pady=(8, 4))
+        ctk.CTkLabel(prow, text="👥  Voices in this clip", font=f["button"], text_color=TEXT).pack(side="left")
+        self.people_n_var = tk.StringVar(value="Auto")
+        ctk.CTkOptionMenu(prow, variable=self.people_n_var, values=["Auto", "1", "2", "3", "4", "5"], width=70, height=28,
+                          font=f["small"], command=lambda _v: self.find_people() if self.people is not None else None
+                          ).pack(side="right")
+        ctk.CTkLabel(prow, text="People", font=f["small"], text_color=MUTED).pack(side="right", padx=6)
+        self.people_btn = app.soft_button(prow, "🔍  Find voices", self.find_people, width=120)
+        self.people_btn.pack(side="right", padx=6)
+        self.people_box = ctk.CTkFrame(pv, fg_color="transparent")
+        self.people_box.pack(fill="x", padx=10, pady=(0, 8))
+        self._draw_people()
 
         # ---- 2. knobs
         k = app.card(left, "2", "Knobs",
@@ -1006,11 +1024,11 @@ class ConvertScreen(ctk.CTkFrame):
         ctk.CTkCheckBox(k, text="📏  Even loudness (off = same level as the clip)", variable=self.loud_var,
                         font=f["body"], text_color=TEXT).pack(anchor="w", pady=(8, 2))
         self.match_var = tk.BooleanVar(value=app.settings.get("vc_match_pitch", True))
-        ctk.CTkCheckBox(k, text="🎯  Match the voice's natural pitch (needs a new CONVERT)",
+        ctk.CTkCheckBox(k, text="🎯  Match the voice's natural pitch",
                         variable=self.match_var, font=f["body"], text_color=TEXT,
                         command=lambda: save_settings(vc_match_pitch=bool(self.match_var.get()))).pack(anchor="w", pady=2)
         self.style_var = tk.BooleanVar(value=app.settings.get("vc_match_style", False))
-        ctk.CTkCheckBox(k, text="🗣  Match the voice's intonation too (needs a new CONVERT)",
+        ctk.CTkCheckBox(k, text="🗣  Match the voice's intonation too",
                         variable=self.style_var, font=f["body"], text_color=TEXT,
                         command=lambda: save_settings(vc_match_style=bool(self.style_var.get()))).pack(anchor="w", pady=2)
         ctk.CTkLabel(k, text="Moves the speech to the new voice's usual pitch first (a deep voice stays deep, a high "
@@ -1103,7 +1121,8 @@ class ConvertScreen(ctk.CTkFrame):
 
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
-        o.update(match=self.match_var.get(), style=self.style_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
+        o.update(people=self.people_opts(self.voice_var.get()), people_n=self._people_n() if self.people else None,
+                 match=self.match_var.get(), style=self.style_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
                  even=self.loud_var.get())
         return o
 
@@ -1145,6 +1164,8 @@ class ConvertScreen(ctk.CTkFrame):
             self.set_status("That's not a video or audio file.", WARN_TEXT)
             return
         self.src = str(path)
+        self.people, self.people_vars = None, {}
+        self._draw_people()
         kind = "🎬 Video" if self._is_video() else "🎵 Audio"
         self.file_lbl.configure(text=f"{kind}:  {path.name}", text_color=TEXT)
         self.drop_title.configure(text="🎬  Drop another clip to swap it" if self.app.dnd else "🎬  Pick a clip")
@@ -1225,6 +1246,79 @@ class ConvertScreen(ctk.CTkFrame):
             self.progress.start()
             self.set_status("Starting… (the first time, the voice changer downloads about 1 GB)")
 
+    NEW, KEEP = "→ the new voice", "Keep as is"
+
+    def _draw_people(self):
+        for w in self.people_box.winfo_children():
+            w.destroy()
+        f = self.app.fonts
+        if not self.people:
+            msg = ("Everyone talking is changed to the new voice. Press 🔍 Find voices to pick who gets changed "
+                   "(or give each person their own voice).") if self.src else "Pick a clip first."
+            ctk.CTkLabel(self.people_box, text=msg, font=f["small"], text_color=MUTED, justify="left", anchor="w",
+                         wraplength=440).pack(fill="x")
+            return
+        voices = Engine.list_voices()
+        for p in self.people:
+            pid = str(p["id"])
+            var = self.people_vars.get(pid) or tk.StringVar(value=self.NEW)
+            self.people_vars[pid] = var
+            row = ctk.CTkFrame(self.people_box, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            ctk.CTkButton(row, text="▶", width=32, height=28, font=f["small"], fg_color=CARD, hover_color=SOFT_HOVER,
+                          text_color=TEXT, command=lambda i=p["id"]: self.hear_person(i)).pack(side="left")
+            ctk.CTkLabel(row, text=f"Person {p['id'] + 1}  ·  {p['seconds']:.0f} s ({p['share'] * 100:.0f}%)",
+                         font=f["body"], text_color=TEXT, width=170, anchor="w").pack(side="left", padx=8)
+            ctk.CTkOptionMenu(row, variable=var, values=[self.NEW, self.KEEP] + voices, width=200, height=28,
+                              font=f["small"], dropdown_font=f["small"], dynamic_resizing=False).pack(side="left")
+        tip = ("Tip: ▶ hears each person. “Keep as is” leaves them alone; pick a voice to give someone their own."
+               if len(self.people) > 1 else "Only one person talks in this clip.")
+        ctk.CTkLabel(self.people_box, text=tip, font=f["small"], text_color=MUTED, justify="left", anchor="w",
+                     wraplength=440).pack(fill="x", pady=(4, 0))
+
+    def _people_n(self):
+        v = self.people_n_var.get()
+        return None if v == "Auto" else int(v)
+
+    def find_people(self):
+        if not self.src:
+            return self.set_status("Pick a clip first.", WARN_TEXT)
+        src, n, eng = self.src, self._people_n(), self.app.engine
+
+        def say(m):
+            self.app.events.put(("call", lambda: self.set_status(m)))
+
+        def done(ok, res):
+            if not ok:
+                return self.set_status(f"❌ {res}", ERR_TEXT)
+            if src != self.src:
+                return
+            self.people = res
+            self._draw_people()
+            self.set_status(f"👥 Found {len(res)} {'person' if len(res) == 1 else 'people'} talking. "
+                            "Pick what each one becomes, then CONVERT.", OK_TEXT)
+        run_job(self.app, lambda: eng.who_talks(src, skip_music=False, progress=say, people=n, full=True)["speakers"],
+                done, "Finding who talks in the clip…")
+
+    def hear_person(self, pid):
+        src, n, eng = self.src, self._people_n(), self.app.engine
+        run_job(self.app, lambda: eng.speaker_sample(src, pid, skip_music=False, people=n, full=True),
+                lambda ok, res: play_wav(res) if ok else self.set_status(f"❌ {res}", ERR_TEXT),
+                f"Getting a few seconds of person {pid + 1}…")
+
+    def people_opts(self, voice):
+        """None (everyone → the new voice) or {person: voice or "" to keep}."""
+        if not self.people:
+            return None
+        m = {}
+        for p in self.people:
+            v = self.people_vars.get(str(p["id"]))
+            v = v.get() if v else self.NEW
+            m[str(p["id"])] = voice if v == self.NEW else ("" if v == self.KEEP else v)
+        if all(x == voice for x in m.values()):
+            return None
+        return m
+
     def compare(self):
         """▶ The first seconds of the original, then the same seconds in the new voice."""
         if not self.result:
@@ -1253,6 +1347,7 @@ class ConvertScreen(ctk.CTkFrame):
         if not files:
             return
         kind, fmt, opts = ("video" if self.out_var.get() == "Video (MP4)" else "audio"), self.fmt_var.get(), self.opts()
+        opts.update(people=None, people_n=None)   # who's who is found per clip; a batch changes everyone
         eng, files = self.app.engine, list(files)
         self._batching, self.batch_stop = True, False
         self.batch_btn.configure(text="✖  Stop batch")

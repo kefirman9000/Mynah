@@ -746,7 +746,7 @@ class Engine:
         self._fp_kind = "simple"
         return audiofx.mfcc_embeddings(y, sr, regions)
 
-    def who_talks(self, path, skip_music=True, progress=None, people=None):
+    def who_talks(self, path, skip_music=True, progress=None, people=None, full=False):
         """Find the people talking in a file. Cached, so asking again is instant.
 
         people: None = work out how many people, or a number to split into.
@@ -757,16 +757,17 @@ class Engine:
 
         say = progress or (lambda m: None)
         path = Path(path)
-        base = (str(path), path.stat().st_mtime if path.exists() else 0, bool(skip_music))
+        base = (str(path), path.stat().st_mtime if path.exists() else 0, bool(skip_music), bool(full))
         key = base + (people,)
         if key in self._who:
             return self._who[key]
-        prev = next((v for k, v in self._who.items() if k[:3] == base), None)
+        prev = next((v for k, v in self._who.items() if k[:4] == base), None)
         if prev is not None:  # same file, another number of people: only regroup
             regions = [dict(r) for r in prev["regions"]]
             return self._group(path, prev["y"], regions, prev["emb"], prev["note"], people, key)
         say(f"Reading {path.name}…")
-        y, wav, note = load_voice_source(path, REF_SR, tmp_name="who.wav")
+        y, wav, note = load_voice_source(path, REF_SR, tmp_name="who.wav",
+                                         **({"max_minutes": None} if full else {}))
         if wav:
             Path(wav).unlink(missing_ok=True)
         y = y.astype(np.float32)
@@ -803,9 +804,9 @@ class Engine:
         self._who[key] = info
         return info
 
-    def speaker_sample(self, path, spk, seconds=5.0, skip_music=True, people=None):
+    def speaker_sample(self, path, spk, seconds=5.0, skip_music=True, people=None, full=False):
         """A few clear seconds of one person, to listen to. Returns a WAV path."""
-        info = self.who_talks(path, skip_music, people=people)
+        info = self.who_talks(path, skip_music, people=people, full=full)
         regs = sorted((r for r in info["regions"] if spk in ("all", r.get("spk"))), key=lambda r: -r["score"])
         parts, used = [], 0.0
         gap = np.zeros(int(0.2 * REF_SR), dtype=np.float32)
@@ -1045,7 +1046,10 @@ class Engine:
         return out
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
-                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False}
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False,
+                   "people": None, "people_n": None}
+    # people: None = change every voice to the chosen voice; or {"0": "Voice", "1": "" (keep as is), …}
+    # for the people found by who_talks (people_n: how many people, None = work it out).
 
     @classmethod
     def voice_quality(cls, voice):
@@ -1077,7 +1081,7 @@ class Engine:
             memo[key] = audiofx.f0_stats(y, sr)
         return memo[key]
 
-    def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False):
+    def _vc_raw(self, src, voice, clean, start, end, say, stop, match=False, style=False, people=None, people_n=None):
         """The slow part: the clip with its speech re-voiced (kept, so option changes are instant).
 
         Returns a dict: orig (original sound, mono), voice_in (the speech that was converted),
@@ -1092,7 +1096,7 @@ class Engine:
         src = Path(src)
         mtime = src.stat().st_mtime if src.exists() else 0
         key = (str(src), mtime, voice, json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice)),
-               bool(clean), start, end, bool(match), bool(style))
+               bool(clean), start, end, json.dumps(people, sort_keys=True), people_n)
         cache = getattr(self, "_vc_cache", None)
         if cache and cache["key"] == key:
             return cache
@@ -1111,28 +1115,29 @@ class Engine:
         if clean:
             say("Cleaning up background noise…")
             voice_in[a:b] = audiofx.clean_noise(voice_in[a:b], REF_SR)[: b - a]
-        match_info = None
-        if style:
-            # How much the pitch moves (a lively speaker vs a flat one), like the target voice.
-            src_st, ref_st = audiofx.f0_stats(voice_in[a:b], REF_SR), self.voice_pitch(voice)
-            if src_st and ref_st and src_st[1] > 0.3:
-                k = float(np.clip(ref_st[1] / src_st[1], 0.5, 2.0))
-                if abs(k - 1) >= 0.08:
-                    say(f"Matching how the voice's pitch moves ({'livelier' if k > 1 else 'flatter'})…")
-                    voice_in[a:b] = audiofx.scale_intonation(voice_in[a:b], REF_SR, k, src_st[0])[: b - a]
-                    match_info = {"style": k}
-        if match:
-            # Shift the speech to the target voice's natural pitch first, so the voice changer
-            # rebuilds it at that pitch (with the target's own timbre), instead of the speaker's.
-            say("Finding the speaker's pitch and the voice's natural pitch…")
-            src_f0, ref_f0 = audiofx.median_f0(voice_in[a:b], REF_SR), self.voice_f0(voice)
-            if src_f0 and ref_f0:
-                semis = float(np.clip(12 * np.log2(ref_f0 / src_f0), -12, 12))
-                match_info = {**(match_info or {}), "src": src_f0, "ref": ref_f0, "semis": semis}
-                if abs(semis) >= 0.4:
-                    say(f"Moving the speech {semis:+.1f} semitones to the voice's pitch…")
-                    voice_in[a:b] = audiofx.speed_pitch(voice_in[a:b], REF_SR, 1.0, semis)[: b - a]
-        chunks = [(a + s, a + e) for s, e in self._vc_chunks(voice_in[a:b], REF_SR, self.VC_CHUNK)]
+        mask, spans = None, None
+        if people:
+            # Only some people, or each person to their own voice: work out who talks when.
+            info = self.who_talks(src, skip_music=False, progress=say, people=people_n, full=True)
+            mask = np.zeros(len(y), dtype=np.float32)
+            jobs = []
+            for r in info["regions"]:
+                to = people.get(str(r.get("spk", 0)), "")
+                s0, e0 = max(a, r["s"]), min(b, r["e"])
+                if not to or e0 - s0 < int(0.15 * REF_SR):
+                    continue
+                if not self.reference_path(to).exists():
+                    raise ValueError(f"Voice “{to}” is missing.")
+                for s, e in self._vc_chunks(voice_in[s0:e0], REF_SR, self.VC_CHUNK) or [(0, e0 - s0)]:
+                    jobs.append((s0 + s, s0 + e, to))
+                mask[s0:e0] = 1.0
+            if not jobs:
+                raise ValueError("Nobody is set to be changed: pick a voice for at least one person.")
+            jobs.sort(key=lambda j: (j[2], j[0]))   # one voice at a time, so the voice changer switches less
+            chunks = jobs
+            spans = sorted(jobs, key=lambda j: j[0])
+        else:
+            chunks = [(a + s, a + e, voice) for s, e in self._vc_chunks(voice_in[a:b], REF_SR, self.VC_CHUNK)]
         if not chunks:
             raise ValueError(f"No speech found in {src.name}" + (" in that part." if (a, b) != (0, len(y)) else "."))
 
@@ -1144,14 +1149,14 @@ class Engine:
             raise RuntimeError(f"Unexpected voice changer rate {out_sr}")
         raw = np.zeros(len(y), dtype=np.float32)
         piece_in = TEMP_DIR / "convert_piece.wav"
-        for k, (s, e) in enumerate(chunks):
+        for k, (s, e, to) in enumerate(chunks):
             if stop():
                 raise InterruptedError("Stopped.")
             say(f"Changing the voice… part {k + 1} of {len(chunks)} "
-                f"({fmt_secs((s - a) / REF_SR)} of {fmt_secs((b - a) / REF_SR)})")
+                + (f"(→ {to}) " if people else f"({fmt_secs((s - a) / REF_SR)} of {fmt_secs((b - a) / REF_SR)})"))
             sf.write(piece_in, voice_in[s:e], REF_SR)
             with self.lock:
-                self._vc_target(vc, voice)  # the voice server may have used the model in between
+                self._vc_target(vc, to)  # the voice server may have used the model in between
                 res = vc.generate(str(piece_in))
             res = np.asarray(res.squeeze(0).detach().cpu().numpy() if hasattr(res, "detach") else res,
                              dtype=np.float32).reshape(-1)
@@ -1163,8 +1168,33 @@ class Engine:
                 res[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
             raw[s:e] += res
         self._vc_cache = {"key": key, "orig": y, "voice_in": voice_in, "raw": raw, "a": a, "b": b,
-                          "src": str(src), "voice": voice, "match": match_info}
+                          "src": str(src), "voice": voice, "mask": mask, "spans": spans}
         return self._vc_cache
+
+    def _vc_pitch_plan(self, c, o, voice=None, parts=None):
+        """How to move the new voice to the target's natural pitch / intonation (measured once per conversion).
+
+        The converted voice is measured (the voice changer may already have moved it part of the way),
+        so only what's still missing is changed."""
+        import audiofx
+        voice = voice or c["voice"]
+        memo = c.setdefault("out_pitch", {})
+        if voice not in memo:
+            seg = (np.concatenate([c["raw"][s0:e0] for s0, e0 in parts]) if parts else c["raw"][c["a"]:c["b"]])
+            memo[voice] = audiofx.f0_stats(seg, REF_SR)
+        out, ref = memo[voice], self.voice_pitch(voice)
+        if not out or not ref:
+            return None
+        semis = float(np.clip(12 * np.log2(ref[0] / out[0]), -12, 12)) if o["match"] else 0.0
+        factor = float(np.clip(ref[1] / out[1], 0.5, 2.0)) if o["style"] and out[1] > 0.3 else 1.0
+        if abs(semis) < 0.4:
+            semis = 0.0
+        if abs(factor - 1) < 0.08:
+            factor = 1.0
+        plan = {"semis": semis, "factor": factor, "median": out[0], "from": out[0], "to": ref[0]}
+        if not c.get("plan"):
+            c["plan"] = plan
+        return plan if (semis or factor != 1.0) else None
 
     def _vc_render(self, c, opts, window=None):
         """The quick part: pitch, tone, strength, effect, enhance and volume on top of the new voice.
@@ -1179,6 +1209,22 @@ class Engine:
             a, b = max(a, window[0]), min(b, window[1])
         sr = REF_SR
         v = c["raw"][a:b].copy()
+        c["plan"] = {}
+        if (o["match"] or o["style"]) and c.get("spans"):
+            # each person's new voice moved to that voice's own natural pitch
+            for to in sorted({sp[2] for sp in c["spans"]}):
+                parts = [(s0, e0) for s0, e0, t in c["spans"] if t == to]
+                m = self._vc_pitch_plan(c, o, to, parts)
+                if not m:
+                    continue
+                for s0, e0 in parts:
+                    s1, e1 = max(a, s0), min(b, e0)
+                    if e1 - s1 > 64:
+                        v[s1 - a:e1 - a] = audiofx.psola(v[s1 - a:e1 - a], sr, m["semis"], m["factor"], m["median"])[: e1 - s1]
+        elif o["match"] or o["style"]:
+            m = self._vc_pitch_plan(c, o)
+            if m:
+                v = audiofx.psola(v, sr, m["semis"], m["factor"], m["median"])[: b - a]
         if abs(o["pitch"]) > 0.01:
             v = audiofx.speed_pitch(v, sr, 1.0, o["pitch"])[: b - a]
         if abs(o["tone"]) > 0.01:  # - deeper (more low end, softer highs)  + brighter
@@ -1199,10 +1245,27 @@ class Engine:
             v2, sr2, _ = audiofx.enhance(v, sr, self.device or "cpu")
             v = librosa.resample(np.asarray(v2, dtype=np.float32), orig_sr=sr2, target_sr=sr) if sr2 != sr else v2
             v = np.pad(np.asarray(v, dtype=np.float32)[: b - a], (0, max(0, (b - a) - len(v))))
-        whole = (c["a"], c["b"]) == (0, len(c["orig"]))
+        mask = c.get("mask")
+        whole = (c["a"], c["b"]) == (0, len(c["orig"])) and mask is None
         # level: -16 LUFS ("even loudness") or the original's own level. When only part of the clip is
         # changed, always match the original there so it blends with the untouched parts.
         orig_part = c["orig"][c["a"]:c["b"]]
+        if mask is not None:
+            # only some people changed: their new voices at the original's level, everyone else untouched
+            m = mask[a:b]
+            ramp = np.convolve(m, np.ones(int(0.03 * sr)) / int(0.03 * sr), mode="same").astype(np.float32)
+            on = m > 0
+            lo = audiofx.measure_lufs(c["orig"][a:b][on], sr) if on.any() else None
+            lv = audiofx.measure_lufs(np.asarray(v, dtype=np.float32)[on], sr) if on.any() else None
+            if lo is not None and lv is not None:
+                v = np.asarray(v, dtype=np.float32) * float(10 ** ((lo - lv + float(o["volume"])) / 20))
+            mixed = (v * ramp + c["orig"][a:b] * (1 - ramp)).astype(np.float32)
+            mixed = audiofx.smooth_limit(mixed, sr, -1.0)
+            if window:
+                return mixed
+            out = c["orig"].copy()
+            out[a:b] = mixed
+            return out.astype(np.float32)
         ol = audiofx.measure_lufs(orig_part, sr)
         target = -16.0 if (o["even"] and whole) or ol is None else min(ol, -12.0)
         v = audiofx.loudness(np.asarray(v, dtype=np.float32), sr, target_lufs=target + float(o["volume"]),
@@ -1238,7 +1301,7 @@ class Engine:
         src = Path(src)
         if not self.reference_path(voice).exists():
             raise ValueError(f"Voice “{voice}” is missing.")
-        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, o["match"], o["style"])
+        c = self._vc_raw(src, voice, o["clean"], o["start"], o["end"], say, stop, people=o["people"], people_n=o["people_n"])
         say("Adding the finishing touches…")
         out = self._vc_render(c, o)
         return self._vc_save(c, out, out_kind, fmt, say)
@@ -1270,11 +1333,11 @@ class Engine:
         preview = write_audio(TEMP_DIR / "convert_result.wav", out, REF_SR)
         base = re.sub(r'[<>:"/\\|?*]+', "_", f"{src.stem} - {voice}")
         notes = []
-        m = c.get("match") or {}
-        if "semis" in m:
-            notes.append(f"pitch matched: {m['src']:.0f} Hz → {m['ref']:.0f} Hz ({m['semis']:+.1f} semitones)")
-        if "style" in m:
-            notes.append(f"intonation {'livelier' if m['style'] > 1 else 'flatter'} ×{m['style']:.2f}")
+        m = c.get("plan") or {}
+        if m.get("semis"):
+            notes.append(f"pitch matched: {m['from']:.0f} Hz → {m['to']:.0f} Hz ({m['semis']:+.1f} semitones)")
+        if m.get("factor", 1) != 1:
+            notes.append(f"intonation {'livelier' if m['factor'] > 1 else 'flatter'} ×{m['factor']:.2f}")
         if (c["a"], c["b"]) != (0, len(c["orig"])):
             notes.append(f"changed {fmt_secs(c['a'] / REF_SR)}–{fmt_secs(c['b'] / REF_SR)}")
         if out_kind == "audio":
@@ -1296,8 +1359,9 @@ class Engine:
         if not c:
             raise ValueError("Convert a clip first.")
         o = {**self.VC_DEFAULTS, **(opts or {})}
-        if bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8] or (bool(o["match"]), bool(o["style"])) != c["key"][8:10]:
-            raise ValueError("Clean-up, matching the pitch or intonation, and the part to change need a new CONVERT.")
+        if (bool(o["clean"]) != c["key"][5] or (o["start"], o["end"]) != c["key"][6:8]
+                or (json.dumps(o["people"], sort_keys=True), o["people_n"]) != c["key"][8:10]):
+            raise ValueError("Clean-up, who gets changed and the part to change need a new CONVERT.")
         out = self._vc_render(c, o)
         if replace and Path(replace).exists():
             Path(replace).unlink(missing_ok=True)
@@ -1315,7 +1379,7 @@ class Engine:
                 return False
             if c["key"][3:5] != (json.dumps(self.merge_parts(voice)), json.dumps(self.merge_options(voice))):
                 return False
-            return (c["key"][5] == bool(o["clean"]) and c["key"][8:10] == (bool(o["match"]), bool(o["style"]))
+            return (c["key"][5] == bool(o["clean"]) and c["key"][8:10] == (json.dumps(o["people"], sort_keys=True), o["people_n"])
                     and (partial or c["key"][6:8] == (o["start"], o["end"])))
         c = getattr(self, "_vc_cache", None)
         if not fits(c, False):
@@ -1327,7 +1391,7 @@ class Engine:
                 if o["end"] is not None:
                     end = min(o["end"], end)
                 full = getattr(self, "_vc_cache", None)
-                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, o["match"], o["style"])
+                c = self._vc_raw(src, voice, o["clean"], start, end, say, should_stop, people=o["people"], people_n=o["people_n"])
                 self._vc_cache = full  # a partial conversion: keep the last full one for "Apply"
                 self._vc_preview_cache = c
         nz = np.flatnonzero(np.abs(c["raw"][c["a"]:c["b"]]) > 1e-4)

@@ -464,6 +464,83 @@ def f0_stats(y, sr, max_seconds=60):
     return med, spread
 
 
+def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0):
+    """Pitch-synchronous pitch change that keeps the voice's own tone (formants) and timing.
+
+    semis: move the whole voice up/down; factor: how much the pitch moves around its usual
+    pitch (>1 livelier, <1 flatter); median: that usual pitch (Hz), else measured.
+    Each pitch period is cut out with a small window and laid back at the new spacing, so
+    the throat and mouth sound stays put and only the pitch changes (no chipmunk, no warble).
+    """
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if (abs(semis) < 0.05 and abs(factor - 1) < 0.03) or len(y) < sr // 4:
+        return y
+    hop = 128
+    track = f0_track(y, sr, hop)
+    voiced = track[track > 0]
+    if len(voiced) < 10:
+        return y
+    med = median or float(np.median(voiced))
+    # smooth the track a little and fill tiny gaps, so periods don't jump around
+    tr = track.copy()
+    for i in range(1, len(tr) - 1):
+        if tr[i] == 0 and tr[i - 1] > 0 and tr[i + 1] > 0:
+            tr[i] = (tr[i - 1] + tr[i + 1]) / 2
+    n = len(y)
+    unv = int(0.01 * sr)
+
+    def f0_at(t):
+        i = min(len(tr) - 1, max(0, int(t // hop)))
+        return tr[i]
+
+    # analysis marks: one per pitch period, on the period's peak
+    marks, periods, voiced_m = [], [], []
+    t = 0
+    while t < n:
+        f = f0_at(t)
+        if f > 0:
+            p = int(sr / f)
+            lo, hi = max(0, t - p // 4), min(n, t + p // 4 + 1)
+            m = lo + int(np.argmax(y[lo:hi])) if hi > lo else t
+            if marks and m <= marks[-1]:
+                m = marks[-1] + max(1, p // 2)
+            marks.append(m); periods.append(p); voiced_m.append(True)
+            t = m + p
+        else:
+            marks.append(t); periods.append(unv); voiced_m.append(False)
+            t += unv
+    marks, periods = np.array(marks), np.array(periods)
+    out = np.zeros(n + 2 * sr, np.float32)
+    wsum = np.zeros(n + 2 * sr, np.float32)
+    ts, k = float(marks[0]), 0
+    while ts < n:
+        while k + 1 < len(marks) and abs(marks[k + 1] - ts) < abs(marks[k] - ts):
+            k += 1
+        m, p = int(marks[k]), int(periods[k])
+        if voiced_m[k]:
+            f = sr / p
+            st = semis + (factor - 1) * 12 * np.log2(f / med)
+            st = float(np.clip(st, -max_shift, max_shift))
+            step = p / (2 ** (st / 12))
+        else:
+            step = p
+        a, b = m - p, m + p
+        if a >= 0 and b <= n:
+            w = np.hanning(b - a).astype(np.float32)
+            g = y[a:b] * w
+            o = int(round(ts)) - p
+            if o >= 0:
+                out[o:o + len(g)] += g
+                wsum[o:o + len(g)] += w
+        ts += max(8.0, step)
+    res = out[:n] / np.maximum(wsum[:n], 0.25)
+    # keep the overall level
+    pk_in, pk_out = float(np.max(np.abs(y))), float(np.max(np.abs(res)))
+    if pk_out > 1e-6:
+        res *= min(pk_in / pk_out * 1.05, 4.0)
+    return res.astype(np.float32)
+
+
 def scale_intonation(y, sr, factor, median=None):
     """Make the pitch move more (factor > 1) or less (< 1) around the speaker's usual pitch,
     keeping the timing: short overlapping windows, each moved by its own amount."""
