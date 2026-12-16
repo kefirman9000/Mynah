@@ -906,7 +906,7 @@ class Engine:
         return out
 
     def convert_media(self, src, voice, out_kind="video", fmt="MP3", clean=False, even_loudness=True,
-                      progress=None, should_stop=None):
+                      progress=None, should_stop=None, volume_db=0.0):
         """Re-voice the speech in `src` (video or audio) as `voice`.
 
         Timing is kept: each piece goes back where it was, so videos stay in sync.
@@ -930,6 +930,7 @@ class Engine:
             Path(wav).unlink(missing_ok=True)
         if len(y) < REF_SR * 0.3:
             raise ValueError(f"{src.name} has no speech to convert.")
+        orig_lufs = audiofx.measure_lufs(y, REF_SR)  # to match the clip's own level
         notes = []
         if clean:
             say("Cleaning up background noise…")
@@ -965,11 +966,14 @@ class Engine:
                 res[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
             out[start:start + length] += res
         out = out[: int(len(y) * ratio)]
-        if even_loudness:
-            say("Evening out the loudness…")
-            out = audiofx.loudness(out, out_sr)
+        # Speech level: -16 LUFS ("even loudness", a comfortable level for talking) or the clip's own
+        # level. A smooth limiter keeps peaks 2 dB under full scale so MP3/AAC can't clip on playback.
+        if even_loudness or orig_lufs is None:
+            target = -16.0
         else:
-            out = audiofx.normalize_peak(out, 0.95)
+            target = min(orig_lufs, -12.0)
+        say("Setting the volume…")
+        out = audiofx.loudness(out, out_sr, target_lufs=target + float(volume_db), ceiling_db=-2.0)
 
         preview = write_audio(TEMP_DIR / "convert_result.wav", out, out_sr)
         base = re.sub(r'[<>:"/\\|?*]+', "_", f"{src.stem} - {voice}")

@@ -902,8 +902,17 @@ class ConvertScreen(ctk.CTkFrame):
         self.loud_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(b, text="🧹  Clean up background noise first (for noisy clips)", variable=self.clean_var,
                         font=f["body"], text_color=TEXT).pack(anchor="w", pady=(8, 2))
-        ctk.CTkCheckBox(b, text="📺  Even loudness (YouTube level)", variable=self.loud_var,
+        ctk.CTkCheckBox(b, text="📏  Even loudness (off = same level as the clip)", variable=self.loud_var,
                         font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
+        vrow = ctk.CTkFrame(b, fg_color="transparent")
+        vrow.pack(fill="x", pady=(10, 0))
+        ctk.CTkLabel(vrow, text="🔊  Volume", font=f["body"], text_color=TEXT).pack(side="left")
+        self.vol_var = tk.DoubleVar(value=0.0)
+        self.vol_lbl = ctk.CTkLabel(vrow, text="0 dB", width=56, font=f["small"], text_color=MUTED)
+        self.vol_lbl.pack(side="right")
+        ctk.CTkSlider(vrow, from_=-12, to=6, number_of_steps=18, variable=self.vol_var,
+                      command=lambda v: self.vol_lbl.configure(text=f"{v:+.0f} dB" if round(v) else "0 dB")
+                      ).pack(side="left", fill="x", expand=True, padx=10)
 
         # ---- 2. the voice and output
         r = app.card(right, "2", "New voice", expand=True)
@@ -1035,7 +1044,7 @@ class ConvertScreen(ctk.CTkFrame):
             return self.set_status("Make a voice first: go Back and drop some audio or video of a voice.",
                                    WARN_TEXT)
         src, kind = self.src, ("video" if self.out_var.get() == "Video (MP4)" else "audio")
-        fmt, clean, loud = self.fmt_var.get(), self.clean_var.get(), self.loud_var.get()
+        fmt, clean, loud, vol = self.fmt_var.get(), self.clean_var.get(), self.loud_var.get(), self.vol_var.get()
         self.stop_flag = False
         self._running = True
         eng = self.app.engine
@@ -1060,7 +1069,7 @@ class ConvertScreen(ctk.CTkFrame):
             self.app.set_status(f"🎭 Voice changed: {Path(out).name}", OK_TEXT)
             play_wav(preview)
         started = run_job(self.app, lambda: eng.convert_media(src, voice, kind, fmt, clean, loud, say,
-                                                              lambda: self.stop_flag),
+                                                              lambda: self.stop_flag, vol),
                           done, f"Changing the voice in {Path(src).name}…")
         if started:
             self.result = None

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.1
+- Fix: the voice changer came out too loud and crackly on loud bits. It used to push everything to YouTube level and squash peaks by bending the waveform, which distorts. Now it:
+  - aims for a comfortable speaking level (-16 LUFS) with "Even loudness" on, or matches the clip's own level with it off,
+  - uses a smooth limiter that turns the volume down a few milliseconds before a peak instead of clipping it,
+  - keeps peaks 2 dB under full scale so MP3 and video sound can't clip on playback.
+- New 🔊 Volume slider on the voice changer (-12 to +6 dB).
+- Speech made with SPEAK and for other apps uses the same smooth limiter, so loud words don't crackle there either.
+
 ## 1.7.0
 - 🎭 Voice changer: take a video or audio clip and make the speech in it sound like one of your voices (merged voices too). The words, timing and feeling stay the same, so videos stay in sync. Save the result as a video (MP4 with the new voice) or as audio only (MP3 or WAV). Open it from the 🎭 Voice changer button next to Merge, then drop a clip or click Browse. Works whichever engine is picked. The first time, it downloads about 1 GB.
 - Long clips are cut at pauses into short pieces, so they fit in memory. You can stop partway.

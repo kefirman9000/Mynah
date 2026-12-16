@@ -365,31 +365,55 @@ def speed_pitch(y, sr, speed=1.0, semitones=0.0):
 
 # ====================================================================== 6. loudness
 
-def loudness(y, sr, target_lufs=-14.0, ceiling_db=-1.0):
-    """Level to YouTube/Spotify loudness (-14 LUFS) with a soft limiter so nothing clips."""
-    if len(y) < int(0.5 * sr):
-        return normalize_peak(y, 0.9)
+def measure_lufs(y, sr):
+    """Integrated loudness in LUFS, or None if it can't be measured (too short / silent)."""
     try:
         import pyloudnorm as pyln
-        meter = pyln.Meter(sr)
-        lufs = meter.integrated_loudness(y.astype(np.float64))
-        if np.isfinite(lufs):
-            y = y * (10 ** ((target_lufs - lufs) / 20))
-        else:
-            y = normalize_peak(y, 0.9)
-    except ImportError:
-        y = normalize_peak(y, 0.9)
-    thr = 10 ** (ceiling_db / 20) * 0.9
-    a = np.abs(y)
-    over = a > thr
-    if np.any(over):
-        y = y.copy()
-        y[over] = np.sign(y[over]) * (thr + (1 - thr) * np.tanh((a[over] - thr) / (1 - thr)))
-    m = float(np.max(np.abs(y)))
+
+        if len(y) < int(0.5 * sr):
+            return None
+        v = pyln.Meter(sr).integrated_loudness(np.asarray(y, dtype=np.float64))
+        return float(v) if np.isfinite(v) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def smooth_limit(y, sr, ceiling_db=-1.5, lookahead_ms=6.0, release_ms=60.0):
+    """Keep peaks under the ceiling by turning the volume down just before them.
+
+    Unlike clipping (or bending each loud sample), the waveform keeps its shape, so
+    there's no crackle. The gain is the smallest needed gain over a short window around
+    each sample, then smoothed, so it never lets a peak through and never jumps.
+    """
+    from scipy.ndimage import minimum_filter1d, uniform_filter1d
+
+    y = np.asarray(y, dtype=np.float32)
+    if not len(y):
+        return y
     ceiling = 10 ** (ceiling_db / 20)
-    if m > ceiling:
-        y = y * (ceiling / m)
-    return y.astype(np.float32)
+    a = np.abs(y)
+    if float(a.max()) <= ceiling:
+        return y
+    need = np.minimum(1.0, ceiling / np.maximum(a, 1e-9)).astype(np.float32)
+    look = max(2, int(sr * lookahead_ms / 1000))
+    hold = max(look, int(sr * release_ms / 1000))
+    # smallest needed gain from `hold` samples back to `look` samples ahead:
+    # turns down just before a peak, and stays down briefly after it (no flutter on low notes)
+    size = hold + look + 1
+    gain = minimum_filter1d(need, size=size, origin=hold - size // 2, mode="nearest")
+    # smooth the steps; the averaging window lies inside the window above, so it never lets a peak through
+    gain = uniform_filter1d(gain, size=look, mode="nearest")
+    out = y * gain
+    return np.clip(out, -ceiling, ceiling).astype(np.float32)  # only rounding leftovers reach this
+
+
+def loudness(y, sr, target_lufs=-14.0, ceiling_db=-1.5):
+    """Level to a loudness target (YouTube/Spotify use -14 LUFS) with a smooth limiter so nothing clips."""
+    if len(y) < int(0.5 * sr):
+        return normalize_peak(y, 0.9)
+    lufs = measure_lufs(y, sr)
+    y = y * (10 ** ((target_lufs - lufs) / 20)) if lufs is not None else normalize_peak(y, 0.9)
+    return smooth_limit(y, sr, ceiling_db)
 
 
 # ====================================================================== the full output chain

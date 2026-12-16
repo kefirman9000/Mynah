@@ -58,7 +58,7 @@ Click **🎭 Voice changer** (next to Merge) to make the speech in a video or au
 2. Pick the voice, and choose **Video (MP4)** or **Audio only** (MP3 or WAV).
 3. Press **🎭 CONVERT**. The words, timing and feeling stay the same, so a video stays in sync. The result plays when it's done and is saved in your outputs folder.
 
-Clear speech works best. Background music and sound effects don't carry over. Tick **🧹 Clean up background noise first** for noisy clips. The first time, it downloads about 1 GB.
+Clear speech works best. Background music and sound effects don't carry over. Tick **🧹 Clean up background noise first** for noisy clips. **📏 Even loudness** sets a comfortable speaking level (untick it to keep the clip's own level), and **🔊 Volume** makes it louder or quieter. The first time, it downloads about 1 GB.
 
 ### Merge voices
 Click **🧬 Merge** to open the merge screen (**← Back** or Esc goes back). It has two tabs:
