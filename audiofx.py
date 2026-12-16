@@ -559,9 +559,9 @@ def psola(y, sr, semis=0.0, factor=1.0, median=None, max_shift=12.0, stretch=1.0
         ts += max(8.0, step)
     res = out[:n_out] / np.maximum(wsum[:n_out], 0.25)
     # keep the overall level
-    pk_in, pk_out = float(np.max(np.abs(y))), float(np.max(np.abs(res)))
-    if pk_out > 1e-6:
-        res *= min(pk_in / pk_out * 1.05, 4.0)
+    r_in, r_out = float(np.sqrt(np.mean(y ** 2))), float(np.sqrt(np.mean(res ** 2)))
+    if r_out > 1e-7:
+        res *= float(np.clip(r_in / r_out, 0.5, 2.0))
     return res.astype(np.float32)
 
 
@@ -663,10 +663,10 @@ def clarity_match(conv, orig, sr, amount=0.6, mask=None, ref=None):
         rc = 10 * np.log10(pc[band].sum(0) / bc)   # how bright the new voice is here
         ro = 10 * np.log10(po[band].sum(0) / bo) + shift[i]   # and the original (in the target's colour)
         ob = 10 * np.log10(po[band].sum(0))
-        real = ob > np.percentile(ob, 20) + 12   # the original has real sound in this band, not just hiss
-        g = np.clip((ro - rc) * amount, -6, 8)
-        g = np.where(loud & real, g, 0)
-        k = 7   # about 70 ms: follows the speech, no fluttering
+        real = np.clip((ob - np.percentile(ob, 20) - 8) / 8, 0, 1)   # real sound in this band, not hiss
+        g = np.clip((ro - rc) * amount, -4, 6)
+        g = g * loud * real
+        k = 95   # about 1 s: follows phrases, never wobbles within or between words
         g = np.convolve(g, np.ones(k) / k, mode="same")
         gains_db[i] = g
     # per-bin gain, smooth across frequency (band centres, interpolated)
@@ -715,7 +715,7 @@ def tone_colour(y, sr):
     return out - np.mean(out[mid])
 
 
-def match_colour(y, sr, target, amount=0.7, mask=None, limit=9.0):
+def match_colour(y, sr, target, amount=0.7, mask=None, limit=5.0):
     """Reshape a voice's long-term tone colour toward `target` (from tone_colour): a smooth EQ."""
     import librosa
     y = np.asarray(y, dtype=np.float32).reshape(-1)
@@ -728,6 +728,9 @@ def match_colour(y, sr, target, amount=0.7, mask=None, limit=9.0):
     d = np.where(np.isfinite(target) & np.isfinite(mine), target - mine, 0.0)
     d = np.convolve(np.pad(d, 1, mode="edge"), [0.25, 0.5, 0.25], mode="valid")   # smooth: no sharp notches
     d = np.clip(d * amount, -limit, limit)
+    # a dull target recording (phone, cheap mic) must not make the new voice muffled: from 2 kHz up,
+    # cut by at most 2 dB
+    d = np.where(np.array(THIRDS) >= 2000, np.maximum(d, -2.0), d)
     S = librosa.stft(y, n_fft=2048, hop_length=512)
     freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
     gd = np.interp(np.log(np.maximum(freqs, 20)), np.log(THIRDS), d, left=d[0], right=d[-1])

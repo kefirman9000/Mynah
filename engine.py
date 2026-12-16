@@ -1153,7 +1153,7 @@ class Engine:
         return out
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
-                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 50.0, "crisp": 0.0, "likeness": 70.0, "breath": 50.0,
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 0.0, "crisp": 0.0, "likeness": 30.0, "breath": 30.0,
                    "passes": 1, "model": "Chatterbox", "steps": 30, "singing": False,
                    "keep_bg": False, "bg_level": 0.0, "draft": False, "fp16": True, "only_speech": True,
                    "people": None, "people_n": None}

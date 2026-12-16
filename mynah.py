@@ -1047,11 +1047,11 @@ class ConvertScreen(ctk.CTkFrame):
         self._knob(k, "pitch", "🎚  Pitch", -12, 12, 24, 0, lambda v: f"{v:+.0f}" if round(v) else "0")
         self._knob(k, "body", "🫁  Body", -6, 6, 24, 0,
                    lambda v: "bigger" if v > 0.2 else ("smaller" if v < -0.2 else "as is"))
-        self._knob(k, "breath", "🌬  Breath & hiss", 0, 100, 20, 50,
+        self._knob(k, "breath", "🌬  Breath & hiss", 0, 100, 20, 30,
                    lambda v: "off" if v < 1 else f"{v:.0f}% less")
-        self._knob(k, "clarity", "✨  Clarity", 0, 100, 20, 50,
+        self._knob(k, "clarity", "✨  Clarity", 0, 100, 20, 0,
                    lambda v: "off" if v < 1 else f"{v:.0f}%")
-        self._knob(k, "likeness", "🎯  Voice likeness", 0, 100, 20, 70,
+        self._knob(k, "likeness", "🎯  Voice likeness", 0, 100, 20, 30,
                    lambda v: "off" if v < 1 else f"{v:.0f}%")
         self._knob(k, "crisp", "🔪  Crisp consonants", 0, 100, 20, 0,
                    lambda v: "off" if v < 1 else f"{v:.0f}%")
@@ -1093,7 +1093,13 @@ class ConvertScreen(ctk.CTkFrame):
                      font=f["small"], text_color=MUTED, justify="left", anchor="w", wraplength=460).pack(fill="x", padx=(28, 0))
         ctk.CTkCheckBox(k, text="🧹  Clean up background noise first (needs a new CONVERT)",
                         variable=self.clean_var, font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
-        app.soft_button(k, "↺  Reset knobs", self.reset_knobs, width=130).pack(anchor="w", pady=(10, 0))
+        krow = ctk.CTkFrame(k, fg_color="transparent")
+        krow.pack(anchor="w", pady=(10, 0))
+        app.soft_button(krow, "↺  Reset knobs", self.reset_knobs, width=130).pack(side="left", padx=(0, 8))
+        app.soft_button(krow, "🧼  Pure (knobs off)", self.pure_knobs, width=150).pack(side="left")
+        ctk.CTkLabel(k, text="Pure: hear the voice changer exactly as it came out, no knobs. Then add knobs one at a "
+                             "time and keep only the ones that help.", font=f["small"], text_color=MUTED,
+                     wraplength=440, justify="left").pack(anchor="w", pady=(4, 0))
 
         # ---- 3. the voice and output
         r = app.card(right, "3", "New voice", expand=True)
@@ -1174,6 +1180,24 @@ class ConvertScreen(ctk.CTkFrame):
         self.effect_var.set("Natural")
         self.enhance_var.set(False)
         self.loud_var.set(True)
+
+    def pure_knobs(self):
+        """Every sound-shaping knob off (and pitch matching), then apply: the voice changer's own result."""
+        for key in ("pitch", "body", "breath", "clarity", "likeness", "crisp", "tone"):
+            if key in self.knobs:
+                var, default, val, fmt = self.knobs[key]
+                var.set(0)
+                val.configure(text=fmt(0))
+        if "strength" in self.knobs:
+            var, default, val, fmt = self.knobs["strength"]
+            var.set(100)
+            val.configure(text=fmt(100))
+        self.match_var.set(False)
+        self.style_var.set(False)
+        self.effect_var.set("Natural")
+        self.enhance_var.set(False)
+        if str(self.apply_btn.cget("state")) == "normal":
+            self.apply_knobs()
 
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}

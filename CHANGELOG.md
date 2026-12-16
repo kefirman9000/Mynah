@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.17.2
+- 🎭 Voice changer knobs no longer hurt the sound:
+  - **🧼 Pure (knobs off)** button: hear the voice changer's result exactly as it came out, then add knobs one at a time.
+  - **✨ Clarity** no longer wobbles (it changed brightness every 70 ms, which sounded robotic); it now follows whole phrases, gently. Off by default.
+  - **🎯 Voice likeness** can't make the voice muffled any more: a dull target recording (phone, cheap mic) used to cut the highs by up to 9 dB; now at most 2 dB. Gentler overall, default 30%.
+  - **Match pitch** keeps the voice's level steadily (it could jump up to 4× before).
+  - **🌬 Breath & hiss** default lowered to 30%.
+
 ## 1.17.1
 - 🎭 Voice changer: fixed a muffled, robotic sound caused by **🌬 Breath & hiss** in 1.17.0. It ran a noise reducer over the words themselves, which smeared the voice. Now it never touches the words: it finds breaths, hiss and silence between words (quiet *and* noise-like), keeps the start and end of every word whole, and turns only those gaps down.
 - The click remover is gentler, so it no longer flattens the peaks of deep voices.
