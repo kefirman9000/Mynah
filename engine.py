@@ -1153,7 +1153,7 @@ class Engine:
         return out
 
     VC_DEFAULTS = {"pitch": 0.0, "tone": 0.0, "strength": 100.0, "effect": "Natural", "enhance": False,
-                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 60.0, "crisp": 15.0, "likeness": 70.0,
+                   "clean": False, "even": True, "volume": 0.0, "start": None, "end": None, "match": False, "style": False, "match_amt": 75.0, "body": 0.0, "clarity": 50.0, "crisp": 0.0, "likeness": 70.0, "breath": 50.0,
                    "passes": 1, "model": "Chatterbox", "steps": 30, "singing": False,
                    "keep_bg": False, "bg_level": 0.0, "draft": False, "fp16": True, "only_speech": True,
                    "people": None, "people_n": None}
@@ -1555,7 +1555,7 @@ class Engine:
         n = min(len(out), len(seg_bg))
         # the background keeps its place next to the voice: scaled like the voice was
         lv, lo = audiofx.measure_lufs(out[:n], REF_SR), audiofx.measure_lufs(seg_voc[:n], REF_SR)
-        g = float(10 ** ((lv - lo) / 20)) if lv is not None and lo is not None else 1.0
+        g = float(10 ** (min(12.0, lv - lo) / 20)) if lv is not None and lo is not None else 1.0
         g *= float(10 ** (float(o.get("bg_level", 0)) / 20))
         mixed = out.copy()
         mixed[:n] = out[:n] + seg_bg[:n] * g
@@ -1573,7 +1573,7 @@ class Engine:
         if window:
             a, b = max(a, window[0]), min(b, window[1])
         sr = REF_SR
-        v = c["raw"][a:b].copy()
+        v = audiofx.declick(c["raw"][a:b].copy(), sr)
         c["plan"] = {}
         if (o["match"] or o["style"]) and c.get("spans"):
             # each person's new voice moved to that voice's own natural pitch
@@ -1616,6 +1616,8 @@ class Engine:
             v = audiofx.clarity_match(v, c["voice_in"][a:b], sr, float(o["clarity"]) / 100, mk, ref)[: b - a]
         if float(o.get("crisp", 0)) > 1:
             v = audiofx.crisp_from(v, c["voice_in"][a:b], sr, float(o["crisp"]) / 100, mk)[: b - a]
+        if float(o.get("breath", 0)) > 1:
+            v = audiofx.breath_hiss(v, sr, float(o["breath"]) / 100, mk)[: b - a]
         if abs(o["tone"]) > 0.01:  # - deeper (more low end, softer highs)  + brighter
             t = float(o["tone"])
             v = audiofx.eq(v, sr, [("low", 220, -1.6 * t), ("high", 3200, 1.6 * t)])
@@ -1647,10 +1649,13 @@ class Engine:
             lo = audiofx.measure_lufs(c["orig"][a:b][on], sr) if on.any() else None
             lv = audiofx.measure_lufs(np.asarray(v, dtype=np.float32)[on], sr) if on.any() else None
             if lo is not None and lv is not None:
-                v = np.asarray(v, dtype=np.float32) * float(10 ** ((lo - lv + float(o["volume"])) / 20))
+                g_db = min(12.0, lo - lv + float(o["volume"]))
+                pk = float(np.percentile(np.abs(np.asarray(v)[on]), 99.95)) + 1e-9 if on.any() else 1.0
+                g_db = min(g_db, 20 * np.log10(0.89 / pk) + 4.0)   # at most 4 dB into the limiter
+                v = np.asarray(v, dtype=np.float32) * float(10 ** (g_db / 20))
             mixed = (v * ramp + c["orig"][a:b] * (1 - ramp)).astype(np.float32)
             if c.get("auto_mask") and o["even"] and (c["a"], c["b"]) == (0, len(c["orig"])) and not window:
-                mixed = audiofx.loudness(mixed, sr, target_lufs=-16.0 + float(o["volume"]), ceiling_db=-2.0)
+                mixed = audiofx.safe_loudness(mixed, sr, target_lufs=-16.0 + float(o["volume"]), ceiling_db=-2.0)
             mixed = audiofx.smooth_limit(mixed, sr, -1.0)
             if window:
                 return mixed
@@ -1659,8 +1664,8 @@ class Engine:
             return out.astype(np.float32)
         ol = audiofx.measure_lufs(orig_part, sr)
         target = -16.0 if (o["even"] and whole) or ol is None else min(ol, -12.0)
-        v = audiofx.loudness(np.asarray(v, dtype=np.float32), sr, target_lufs=target + float(o["volume"]),
-                             ceiling_db=-2.0)
+        v = audiofx.safe_loudness(np.asarray(v, dtype=np.float32), sr, target_lufs=target + float(o["volume"]),
+                                  ceiling_db=-2.0)
         if window:
             return v
         out = c["orig"].copy()

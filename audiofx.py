@@ -662,8 +662,10 @@ def clarity_match(conv, orig, sr, amount=0.6, mask=None, ref=None):
             continue
         rc = 10 * np.log10(pc[band].sum(0) / bc)   # how bright the new voice is here
         ro = 10 * np.log10(po[band].sum(0) / bo) + shift[i]   # and the original (in the target's colour)
-        g = np.clip((ro - rc) * amount, -6, 12)
-        g = np.where(loud, g, 0)
+        ob = 10 * np.log10(po[band].sum(0))
+        real = ob > np.percentile(ob, 20) + 12   # the original has real sound in this band, not just hiss
+        g = np.clip((ro - rc) * amount, -6, 8)
+        g = np.where(loud & real, g, 0)
         k = 7   # about 70 ms: follows the speech, no fluttering
         g = np.convolve(g, np.ones(k) / k, mode="same")
         gains_db[i] = g
@@ -748,6 +750,10 @@ def crisp_from(conv, orig, sr, amount=0.4, mask=None, cutoff=6500):
     hi = highpass(hi, sr, cutoff)   # steeper
     lc, lo = float(np.sqrt(np.mean(conv ** 2)) + 1e-9), float(np.sqrt(np.mean(orig ** 2)) + 1e-9)
     hi = hi * (lc / lo) * amount * 1.4   # at the new voice's level
+    from scipy.ndimage import uniform_filter1d
+    he = 20 * np.log10(np.sqrt(np.maximum(uniform_filter1d(hi * hi, size=int(0.02 * sr), mode="nearest"), 0)) + 1e-9)
+    gate = np.clip((he - (np.percentile(he, 30) + 10)) / 8, 0, 1)   # consonants, not hiss or breath
+    hi = hi * uniform_filter1d(gate, size=int(0.01 * sr), mode="nearest").astype(np.float32)
     if mask is not None:
         hi = hi * np.asarray(mask, dtype=np.float32)[: len(conv)]
     return (conv + hi).astype(np.float32)
@@ -897,6 +903,76 @@ def smooth_limit(y, sr, ceiling_db=-1.5, lookahead_ms=6.0, release_ms=60.0):
     gain = uniform_filter1d(gain, size=look, mode="nearest")
     out = y * gain
     return np.clip(out, -ceiling, ceiling).astype(np.float32)  # only rounding leftovers reach this
+
+
+def declick(y, sr, k=4.0):
+    """Soften isolated spikes (clicks, pops) that stick far out above the sound around them."""
+    from scipy.ndimage import maximum_filter1d, uniform_filter1d
+    y = np.asarray(y, dtype=np.float32)
+    if len(y) < sr // 10:
+        return y
+    from scipy.ndimage import median_filter
+    a = np.abs(y)
+    # the level around each moment, from 1 ms peaks and a median (a click doesn't raise it)
+    blk = max(1, int(0.001 * sr))
+    n = len(a) // blk
+    peaks = a[: n * blk].reshape(n, blk).max(axis=1)
+    level = median_filter(peaks, size=25, mode="nearest")
+    level = np.repeat(level, blk)
+    level = np.pad(level, (0, len(a) - len(level)), mode="edge") + 1e-4
+    lim = k * level
+    over = a > lim
+    if not over.any():
+        return y
+    gain = np.where(over, lim / np.maximum(a, 1e-9), 1.0).astype(np.float32)
+    gain = -maximum_filter1d(-gain, size=int(0.002 * sr) + 1)   # widen a little
+    gain = uniform_filter1d(gain, size=int(0.001 * sr) + 1)
+    return (y * gain).astype(np.float32)
+
+
+def safe_loudness(y, sr, target_lufs=-16.0, ceiling_db=-1.5, max_limit_db=4.0):
+    """Like loudness(), but never pushes the peaks more than max_limit_db into the limiter: if reaching
+    the target would need heavier limiting (which sounds crushed, like clipping), it stops short."""
+    y = np.asarray(y, dtype=np.float32)
+    if len(y) < int(0.5 * sr):
+        return normalize_peak(y, 0.9)
+    lufs = measure_lufs(y, sr)
+    if lufs is None:
+        return smooth_limit(normalize_peak(y, 0.9), sr, ceiling_db)
+    g = target_lufs - lufs
+    pk = float(np.percentile(np.abs(y), 99.95)) + 1e-9
+    over = 20 * np.log10(pk) + g - ceiling_db
+    if over > max_limit_db:
+        g -= over - max_limit_db
+    return smooth_limit(y * float(10 ** (g / 20)), sr, ceiling_db)
+
+
+def breath_hiss(y, sr, amount=0.5, mask=None):
+    """Less hiss and quieter breaths in a voice: noise reduction, then the quiet moments between words
+    (where breaths and hiss live) are turned down gently."""
+    from scipy.ndimage import uniform_filter1d
+    y = np.asarray(y, dtype=np.float32)
+    if amount < 0.02 or len(y) < sr:
+        return y
+    out = y
+    try:
+        import noisereduce as nr
+        out = np.asarray(nr.reduce_noise(y=y, sr=sr, stationary=False, prop_decrease=0.35 + 0.5 * amount),
+                         dtype=np.float32)[: len(y)]
+    except Exception:  # noqa: BLE001
+        pass
+    env = np.sqrt(np.maximum(uniform_filter1d(out * out, size=int(0.03 * sr), mode="nearest"), 0)) + 1e-7
+    db = 20 * np.log10(env)
+    speech = float(np.percentile(db, 90))
+    th = speech - 18 - 6 * (1 - amount)
+    # below the threshold: down by up to (10 + 20×amount) dB, smoothly
+    red = np.clip((th - db) / 10, 0, 1) * (10 + 20 * amount)
+    red = uniform_filter1d(red, size=int(0.04 * sr), mode="nearest")
+    out = out * (10 ** (-red / 20)).astype(np.float32)
+    if mask is not None:
+        m = np.asarray(mask, dtype=np.float32)[: len(y)]
+        out = out * m + y * (1 - m)
+    return out.astype(np.float32)
 
 
 def loudness(y, sr, target_lufs=-14.0, ceiling_db=-1.5):

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.17.0
+- 🎭 Voice changer: fixes for a crushed, "clipping" sound and breathy noise:
+  - **Safe loudness:** bringing the new voice up to level could push its peaks far into the limiter, which sounds crushed, like clipping. Now Mynah stops short of the loudness target instead of crushing the peaks (at most 4 dB of limiting), and automatic boosts are capped.
+  - **Click removal:** isolated clicks and pops from the voice changer are softened before anything else.
+  - **🌬 Breath & hiss** (new knob, default 50%): less hiss in the new voice, and the quiet moments between words, where breaths and hiss live, are turned down smoothly.
+  - **✨ Clarity** no longer brightens noise: it only brings back brightness where the original had real sound in that range, not hiss, and its boost is smaller (default 50%).
+  - **🔪 Crisp consonants** is now off by default, and when on, it only adds the original's top end on consonants, not breaths or hiss.
+
 ## 1.16.0
 - 🎭 Voice changer: **🗣 Only where someone talks** (on by default, remembered). Mynah finds the moments where someone is actually talking and changes only those. Music, background noise and sound effects without talking stay exactly as they were, instead of going through the voice changer, which was slower and could turn music into garbled "voice". The status line says how much was changed, e.g. "changed the 3:12 where someone talks, of 10:00". It works best together with 🎵 Keep the background (the talking is found in the voice alone). Untick it to change the whole clip like before. Needs a new CONVERT.
 

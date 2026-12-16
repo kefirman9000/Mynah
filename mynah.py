@@ -1047,11 +1047,13 @@ class ConvertScreen(ctk.CTkFrame):
         self._knob(k, "pitch", "🎚  Pitch", -12, 12, 24, 0, lambda v: f"{v:+.0f}" if round(v) else "0")
         self._knob(k, "body", "🫁  Body", -6, 6, 24, 0,
                    lambda v: "bigger" if v > 0.2 else ("smaller" if v < -0.2 else "as is"))
-        self._knob(k, "clarity", "✨  Clarity", 0, 100, 20, 60,
+        self._knob(k, "breath", "🌬  Breath & hiss", 0, 100, 20, 50,
+                   lambda v: "off" if v < 1 else f"{v:.0f}% less")
+        self._knob(k, "clarity", "✨  Clarity", 0, 100, 20, 50,
                    lambda v: "off" if v < 1 else f"{v:.0f}%")
         self._knob(k, "likeness", "🎯  Voice likeness", 0, 100, 20, 70,
                    lambda v: "off" if v < 1 else f"{v:.0f}%")
-        self._knob(k, "crisp", "🔪  Crisp consonants", 0, 100, 20, 15,
+        self._knob(k, "crisp", "🔪  Crisp consonants", 0, 100, 20, 0,
                    lambda v: "off" if v < 1 else f"{v:.0f}%")
         self._knob(k, "tone", "🌗  Tone", -5, 5, 20, 0,
                    lambda v: "deeper" if v < -0.2 else ("brighter" if v > 0.2 else "even"))
