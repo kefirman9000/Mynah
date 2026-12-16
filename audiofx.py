@@ -424,6 +424,26 @@ def apply_preset(y, sr, name):
 
 # ====================================================================== 8. speed & pitch
 
+def median_f0(y, sr, max_seconds=60):
+    """The typical speaking pitch (Hz) of a voice, or None: the median pitch of the voiced, louder frames."""
+    import librosa
+    y = np.asarray(y, dtype=np.float32).reshape(-1)
+    if len(y) > max_seconds * sr:  # long clips: a few slices from across it are plenty
+        n, step = int(10 * sr), len(y) // 6
+        y = np.concatenate([y[i:i + n] for i in range(0, len(y) - n, step)][:6])
+    if len(y) < sr * 0.3:
+        return None
+    hop = 256
+    f0 = librosa.yin(y, fmin=60, fmax=500, sr=sr, frame_length=1024, hop_length=hop)
+    rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=hop)[0][: len(f0)]
+    f0 = f0[: len(rms)]
+    loud = rms > max(float(np.percentile(rms, 90)) * 0.25, 1e-4)
+    good = f0[loud & (f0 > 62) & (f0 < 490)]
+    if len(good) < 20:
+        return None
+    return float(np.median(good))
+
+
 def speed_pitch(y, sr, speed=1.0, semitones=0.0):
     import librosa
     if abs(semitones) > 0.01:

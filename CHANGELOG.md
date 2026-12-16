@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.10.2
+- 🎭 Voice changer: **🎯 Match the voice's natural pitch** (on by default). Mynah measures the speaker's usual pitch in your clip and the new voice's usual pitch (from its reference clip), then moves the speech to that pitch *before* changing the voice. A man's clip re-voiced as a woman's voice (or the other way round) now sounds like that person, not like them speaking at someone else's pitch. The **Pitch** knob still fine-tunes on top. After converting, the status line shows what it did, e.g. "pitch matched: 110 Hz → 205 Hz (+10.9 semitones)". Turning it on or off needs a new CONVERT. Your choice is remembered.
+
 ## 1.10.1
 - Live mic: effect buttons right in the live panel (Robot, Demon, Monster, Orc, Goblin, Giant, Chipmunk, Alien, Ghost, Cyborg, Walkie-talkie, Radio, Phone, Megaphone, Cave, Retro). If the live voice has no effect, the panel says so (you sounded just like yourself).
 - **🎧 Hear what they hear**: records 4 seconds of exactly what goes out and plays it back. While you talk your own head carries your real voice, which hides the effect, so this is the way to check.

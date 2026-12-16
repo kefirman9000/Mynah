@@ -999,6 +999,13 @@ class ConvertScreen(ctk.CTkFrame):
         self.loud_var = tk.BooleanVar(value=True)
         ctk.CTkCheckBox(k, text="📏  Even loudness (off = same level as the clip)", variable=self.loud_var,
                         font=f["body"], text_color=TEXT).pack(anchor="w", pady=(8, 2))
+        self.match_var = tk.BooleanVar(value=app.settings.get("vc_match_pitch", True))
+        ctk.CTkCheckBox(k, text="🎯  Match the voice's natural pitch (needs a new CONVERT)",
+                        variable=self.match_var, font=f["body"], text_color=TEXT,
+                        command=lambda: save_settings(vc_match_pitch=bool(self.match_var.get()))).pack(anchor="w", pady=2)
+        ctk.CTkLabel(k, text="Moves the speech to the new voice's usual pitch first (a deep voice stays deep, a high "
+                             "voice stays high), so it sounds more like that voice. Pitch above fine-tunes it.",
+                     font=f["small"], text_color=MUTED, justify="left", anchor="w", wraplength=460).pack(fill="x", padx=(28, 0))
         ctk.CTkCheckBox(k, text="🧹  Clean up background noise first (needs a new CONVERT)",
                         variable=self.clean_var, font=f["body"], text_color=TEXT).pack(anchor="w", pady=2)
         app.soft_button(k, "↺  Reset knobs", self.reset_knobs, width=130).pack(anchor="w", pady=(10, 0))
@@ -1076,7 +1083,7 @@ class ConvertScreen(ctk.CTkFrame):
 
     def opts(self):
         o = {key: float(var.get()) for key, (var, *_rest) in self.knobs.items()}
-        o.update(effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
+        o.update(match=self.match_var.get(), effect=self.effect_var.get(), enhance=self.enhance_var.get(), clean=self.clean_var.get(),
                  even=self.loud_var.get())
         return o
 
