@@ -16,6 +16,8 @@ without permission, and Mynah never gives that permission.
     GET  /api/live/status?session=ID   -> {"state": "loading"|"ready"|"error"|"ended", "stage", "block", …}
     POST /api/live/audio?session=ID    body: `block` samples, 16-bit 48 kHz mono -> the same, in the new voice
     POST /api/live/stop {"session"}    POST /api/live/install   opens the one-time installer
+    POST /api/load     load the speech model now (the Mynah Live app starts without it)
+    POST /api/samples  add the sample voices that come with Mynah -> {"added": [...]}
     POST /api/unload   free graphics memory now (loads again when next needed)
     POST /api/device   {"device": "cuda"|"cpu"|"auto"}  where the models run
     POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
@@ -261,6 +263,7 @@ class VoiceServer:
         self.switching = None
         self.load_error = ""
         self._live = None
+        self.lazy = False                   # Mynah Live: load the speech model only when something needs it
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -328,6 +331,14 @@ class VoiceServer:
 
         threading.Thread(target=run, daemon=True).start()
 
+    def need_engine(self):
+        if self.ready:
+            return
+        if self.lazy:
+            self.lazy = False
+            self.load_in_background()
+        raise RuntimeError("Mynah's voice engine is still starting.")
+
     def set_ready(self, device):
         self.device = device
         self.ready = True
@@ -377,7 +388,8 @@ class VoiceServer:
                 "device": self.engine.device if loaded else None, "prefer": self.engine.prefer or "auto",
                 "listenLoaded": self._listener is not None and self._listener.pipe is not None,
                 "warming": self.warming, "voices": Engine.list_voices(), "styles": list(STYLES),
-                "features": FEATURES, "liveInstalled": livevoice.installed(), "background": self.background}
+                "features": FEATURES, "lazy": self.lazy, "liveInstalled": livevoice.installed(),
+                "samplesMissing": len(Engine.sample_voices(missing_only=True)), "background": self.background}
 
     def _voice(self, name):
         from engine import Engine
@@ -397,8 +409,7 @@ class VoiceServer:
         if not text:
             raise ValueError("No text to say.")
         voice = self._voice(req.get("voice"))
-        if not self.ready:
-            raise RuntimeError("Mynah's voice engine is still starting.")
+        self.need_engine()
         if (self.engine.engine_name or self.engine.wanted) == "Chatterbox Turbo":
             text = actions_to_tags(text)
 
@@ -436,8 +447,7 @@ class VoiceServer:
         from engine import REF_SR, TEMP_DIR
 
         voice = self._voice(voice_name)
-        if not self.ready:
-            raise RuntimeError("Mynah's voice engine is still starting.")
+        self.need_engine()
         audio, sr = read_wav(data)
         y = np.asarray(audio, dtype=np.float32)
         if sr != REF_SR:
@@ -692,6 +702,12 @@ class VoiceServer:
                         import os
                         threading.Timer(0.3, lambda: os._exit(0)).start()
                         return None
+                    if path == "/api/samples":
+                        from engine import Engine
+                        added = Engine.add_samples()
+                        if server.on_request:
+                            server.on_request(client, "adding sample voices")
+                        return self._send(200, {"added": added})
                     if path == "/api/live/start":
                         import livevoice
                         if server.on_request:
@@ -724,6 +740,11 @@ class VoiceServer:
                         else:
                             subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", str(d)])
                         return self._send(200, {"dir": str(d)})
+                    if path == "/api/load":
+                        if server.lazy:
+                            server.lazy = False
+                            server.load_in_background()
+                        return self._send(200, {"ok": True})
                     if path == "/api/warm":
                         server.warm(req)
                         return self._send(200, {"ok": True})
@@ -769,3 +790,72 @@ def run_background(idle_exit=0, prefer=None):
     srv.load_in_background()
     while True:
         time.sleep(3600)
+
+
+def open_window(page, size):
+    """A page of this server in a window of its own (Edge or Chrome). Returns its process, or None if it
+    opened in the normal browser."""
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from engine import TEMP_DIR
+    url = f"http://127.0.0.1:{PORT}/board/{page}"
+    if sys.platform.startswith("win"):
+        for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""), os.environ.get("LOCALAPPDATA", "")):
+            for rel in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
+                exe = Path(base) / rel
+                if base and exe.exists():
+                    return subprocess.Popen([str(exe), f"--app={url}", f"--user-data-dir={TEMP_DIR / 'board-window'}",
+                                             "--no-first-run", "--no-default-browser-check", "--disable-background-mode",
+                                             "--autoplay-policy=no-user-gesture-required", f"--window-size={size}"])
+    import webbrowser
+    webbrowser.open(url)
+    return None
+
+
+def window_closed(alive, quiet, opened_for):
+    """Is the Mynah Live window gone? alive: its browser process still runs (None: unknown);
+    quiet: seconds since the page last asked for something (it asks every 4 s)."""
+    if alive:
+        return False    # also when the PC slept, or a minimized page was slowed down
+    if alive is None or opened_for < 10:    # handed to a browser that was already open: only silence tells
+        return quiet > 100
+    return quiet > 6
+
+
+def run_live():
+    """--live: the Mynah Live app. Only the live voice page; the speech model isn't loaded.
+    Uses the Mynah that's already open if there is one, and quits when its window closes."""
+    import os
+    import urllib.request
+
+    import updater
+    from engine import Engine
+
+    if not Engine.list_voices():
+        Engine.add_samples()
+    srv = VoiceServer(Engine(), updater.local_version(), background=True)
+    srv.lazy = True
+    if not srv.start():
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/status", headers={"X-Mynah-Client": "Mynah Live"})
+            with urllib.request.urlopen(req, timeout=5) as r:  # noqa: S310
+                ok = json.loads(r.read()).get("app") == "mynah"
+        except Exception:  # noqa: BLE001
+            ok = False
+        if not ok:
+            raise RuntimeError(f"Another program is using port {PORT}, which Mynah needs.")
+        open_window("live.html", "900,980")
+        return
+    proc = open_window("live.html", "900,980")
+    t0 = time.time()
+    srv.last_used = t0
+    while True:
+        time.sleep(2)
+        now = time.time()
+        if window_closed(None if proc is None else proc.poll() is None, now - srv.last_used, now - t0):
+            if srv._live is not None and srv._live.proc is not None:  # noqa: SLF001
+                srv._live.proc.kill()  # noqa: SLF001
+            os._exit(0)

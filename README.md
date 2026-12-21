@@ -21,6 +21,7 @@ After that, just double-click `Start Mynah.bat` whenever you want to use it.
 1. **Choose a voice** (tip: just **drag audio or video files onto the window**)
    - **🎤 Record** — read the short text on screen into your mic (about 15 seconds), click **Listen** to check, then **Use this** and give it a name.
    - **📁 From files** — pick one or more audio **or video** files of ONE person talking (10–20 seconds total, no music or background noise). Videos (mp4, mov, mkv, webm, avi…) work too: Mynah takes the sound out of them for you.
+   - **🎁 Sample voices** — eight ready-made, computer-made voices to try right away (American and British).
    - Click **▶ Hear it** to check a saved voice.
 2. **Type what it should say** — any length, or drag a `.txt` file onto the window. Pick a speaking style if you like (Normal, Calm, Expressive, Very dramatic).
 3. **Press SPEAK** — it plays automatically and is saved as **MP3** or **WAV** (pick next to *File type*). Use **💾 Save as…** to put a copy somewhere else, or **📂 Open folder** to see everything you've made.
@@ -141,6 +142,8 @@ Click **🎙 Live mic** and go down the three steps:
 3. **Who hears it**: start with **🎧 Just me** and headphones. For calls, pick **📞 A call or another app**. This needs the free [VB-CABLE](https://vb-audio.com/Cable/): unzip it, right-click the setup, **Run as administrator**, then restart the PC. Press **Test the fake mic** to check it.
 
 **In Google Voice:** press **🎙 Go live** and keep that window open. On voice.google.com, click the headset icon at the top right, then pick **CABLE Output** as the microphone and your **headphones** as the speakers. Discord, Zoom, OBS and games work the same way.
+
+**Just want the live voice?** Double-click **`Mynah Live.bat`**: a small app with only this page. It goes live by itself when it opens, with the voice and settings you used last. Untick **Go live by itself when this app opens** to start it yourself. It doesn't load the big speech model (only if you use a Mynah voice with 🗣 Re-spoken), and closing the window stops everything.
 
 If it can't keep up, pick **⚡ Quickest** and close games or AI models that use the graphics card. Details are in `seedvc-live-log.txt`. Only use voices you have permission to use.
 

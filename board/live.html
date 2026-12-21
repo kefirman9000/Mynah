@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mynah Live</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='82' font-size='80'>🎙</text></svg>">
+<link rel="stylesheet" href="board.css">
+<style>
+  body { margin: 0; }
+  #page-chat { max-width: 900px; margin: 0 auto; padding: 18px; }
+  .sfx-solo .sfx-live { padding: 14px 18px; border-radius: var(--radius); }
+  .sfx-solo .sfx-box { background: none; border: 0; padding: 8px 0 0; }
+</style>
+</head>
+<body>
+<div id="page-chat"><div class="chat-main"></div></div>
+<div class="toasts" id="toasts"></div>
+<div class="modal-back" id="modal" hidden><div class="modal" id="modalBox"></div></div>
+<script>window.MYNAH_LIVE_APP = true;</script>
+<script src="board-host.js"></script>
+<script src="sfx.js"></script>
+<script>window.addEventListener("load", boardStart);</script>
+</body>
+</html>

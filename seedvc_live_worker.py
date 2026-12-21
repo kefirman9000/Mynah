@@ -105,8 +105,18 @@ class LiveModel:
             self.style = self.style_model((feat - feat.mean(dim=0, keepdim=True))[None])
             self.ref_mel = self.mel(wav[None])
             n = torch.LongTensor([self.ref_mel.size(2)]).to(self.dev)
-            self.ref_cond = self.model.length_regulator(self.content(w16), ylens=n, n_quantizers=3, f0=None)[0]
+            content = self.content(w16)
+            if self.half and not bool(torch.isfinite(content).all()):
+                self._full()
+                content = self.content(w16)
+            self.ref_cond = self.model.length_regulator(content, ylens=n, n_quantizers=3, f0=None)[0]
         self.key = key
+
+    def _full(self):
+        """Half precision went wrong on this card: full precision from now on (a bit slower)."""
+        print("[live] half precision failed, using full precision")
+        self.half = False
+        self.w2v = self.w2v.float()
 
     CE_ONLY = 100   # frames (2 s) only the speech model hears; the voice model gets the last part
 
@@ -119,10 +129,9 @@ class LiveModel:
             cond = self.model.length_regulator(s, ylens=n, n_quantizers=3, f0=None)[0]
             mu = torch.cat([self.ref_cond, cond], dim=1)
             mel = self._mel(mu)
-            if self.half and not bool(torch.isfinite(mel).all()):    # half precision went wrong: use full from now on
-                self.half = False
-                self.w2v = self.w2v.float()
-                mel = self._mel(mu)
+            if self.half and not bool(torch.isfinite(mel).all()):
+                self._full()
+                return self.convert(x16, frames, tail)      # from the start: the speech part may be broken too
             wav = self.vocoder(mel.float()).reshape(-1)
             # count from the end: `tail` frames of future, then the part we want
             out_n, tail_n = frames * self.sr // 50, tail * self.sr // 50

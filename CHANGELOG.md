@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.18.1
+- 🎙 **Mynah Live**, a small app with just the live voice: double-click **`Mynah Live.bat`**. It goes live by itself with your last voice and settings (untick **Go live by itself when this app opens** if you'd rather press the button). It doesn't load the big speech model, so it opens faster and leaves more graphics memory, and it closes completely with its window. It shares voices and settings with Mynah.
+- 🎁 **Sample voices**: eight ready-made voices to try, American and British, women and men, from soft to deep. Press **🎁 Sample voices** in step 1, or **Add sample voices** in Live mic. New installs get them automatically. They're computer-made (with Kokoro, Apache 2.0), not real people. They work everywhere: SPEAK, the voice changer, merging and live.
+- Fix: on some graphics cards the live voice could stay silent without an error, because fast (half-precision) math failed while preparing the voice. It now switches to full precision by itself.
+
 ## 1.18.0
 - 🎙 Live mic: **🎭 Another voice, live**. Talk, and you come out as one of your Mynah voices while you're still talking. It goes straight from speech to speech: nothing is written down and read out again, so your words, timing and feeling stay. Pick **⚡ Quickest**, **Balanced** or **✨ Best sound**; the panel shows how far behind you it is. Needs an Nvidia graphics card and the Seed-VC add-on (the same one-time install as the voice changer; the first time, it downloads about 1.5 GB more).
   - Silent until it's ready, and silent if something goes wrong: your own voice is never sent by accident.

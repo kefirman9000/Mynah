@@ -8,6 +8,7 @@
 
 // The same file runs in Mynah's Sound board window (board-host.js sets SFX_HOST = "mynah").
 const SFX = (() => {
+  const SOLO = typeof window !== "undefined" && !!window.MYNAH_LIVE_APP;   // the Mynah Live app: only the live panel (live.html)
   const HOST = (typeof window !== "undefined" && window.SFX_HOST) || "aicm";
   const SAVE_WHERE = HOST === "mynah" ? "Mynah's outputs\\Sound board" : "Documents\\Game Voice Sounds";
   const SR = 44100;
@@ -1077,6 +1078,7 @@ const SFX = (() => {
     hot.looping = false;
   }
   function hotFire(name) {
+    if (SOLO && !["live", "mute", "hold"].includes(name)) return;
     const d = D();
     if (name.startsWith("pad")) {
       const i = +name.slice(3) - 1;
@@ -1092,11 +1094,11 @@ const SFX = (() => {
   }
   function hotHTML() {
     return `<div class="sfx-box" id="sfxHot"><div class="sfx-bt">⌨ Hotkeys in other apps</div>
-      <label class="row small" style="gap:8px"><input type="checkbox" id="sfxHotOn" ${hot.on ? "checked" : ""}> On: play pads and control the live mic from a game, Discord…</label>
+      <label class="row small" style="gap:8px"><input type="checkbox" id="sfxHotOn" ${hot.on ? "checked" : ""}> On: ${SOLO ? "" : "play pads and "}control the live mic from a game, Discord…</label>
       <label class="small muted" style="display:block;margin-top:6px">Keys <select id="sfxHotMods"><option value="ctrl+alt">Ctrl + Alt + key</option><option value="ctrl+shift">Ctrl + Shift + key</option></select></label>
-      <div class="small muted" style="margin-top:6px">${HOT_KEYS.map(([k, w]) => `<div><kbd>${modsLabel()}+${k}</kbd> ${esc(w)}</div>`).join("")}</div>
+      <div class="small muted" style="margin-top:6px">${HOT_KEYS.filter(([k]) => !SOLO || "LMH".includes(k)).map(([k, w]) => `<div><kbd>${modsLabel()}+${k}</kbd> ${esc(w)}</div>`).join("")}</div>
       ${hot.err ? `<div class="small sfx-warn" style="margin-top:6px">${esc(hot.err)}</div>` : ""}
-      <div class="small faint" style="margin-top:6px">Keep this window open (it can be minimized). Pads go into the call when Live mic is on.</div>
+      <div class="small faint" style="margin-top:6px">Keep this window open (it can be minimized).${SOLO ? "" : " Pads go into the call when Live mic is on."}</div>
     </div>`;
   }
   function drawHot() {
@@ -1171,6 +1173,12 @@ const SFX = (() => {
   }
   function draw() {
     if (!el) return;
+    if (SOLO) {
+      el.className = "sfx-solo";
+      el.innerHTML = liveHTML();
+      wireLive(); wireHot();
+      return;
+    }
     const d = D(), k = st.cur, f = d.fx;
     const voices = Object.entries(VOICES).map(([vk, v]) => `<button class="chip ${d.voice === vk ? "on" : ""}" data-voice="${vk}">${esc(v.label)}</button>`).join("");
     const chatChars = (chat.chars || []).map((c) => `<option value="char:${esc(c.id)}">${esc(c.emoji || "🎭")} ${esc(c.name)}</option>`).join("");
@@ -1570,7 +1578,7 @@ const SFX = (() => {
   }
   // Pads on the keyboard while the board is open. Esc stops everything.
   document.addEventListener("keydown", (e) => {
-    if (!isOpen() || page !== "chat" || e.ctrlKey || e.metaKey || e.altKey || !$("#modal").hidden) return;
+    if (SOLO || !isOpen() || page !== "chat" || e.ctrlKey || e.metaKey || e.altKey || !$("#modal").hidden) return;
     if (e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
     if (e.key === "Escape") { jamStop(0); jamStop(1); if (lastPlay) lastPlay.pause(); return; }
     if (e.key === " ") { e.preventDefault(); jams[st.cur].on ? jamStop(st.cur) : jamStart(st.cur); return; }
@@ -1684,11 +1692,11 @@ const SFX = (() => {
   // mode: "fx" (your voice through effects), "ai" (turned into another voice as you talk) or "accent" (re-spoken).
   // dest: "me" (just your headphones) or "app" (a fake microphone other apps can pick).
   const live = { muted: false, accent: { voice: "", fx: true, ...(saved.accent || {}) }, winList: null, log: [], hold: false, holdVol: 0.5, holdClip: saved.holdClip || "", sendPads: saved.liveSendPads ?? true, on: false, ctx: null, stream: null, node: null, chain: null, mon: null, rec: null, level: 0, deck: 0,
-    inId: saved.liveIn || "", dest: saved.liveDest || "", monId: saved.liveMonId || "", cableId: saved.liveCable || "", monitor: saved.liveMon ?? true, mode: saved.liveMode || ((saved.accent || {}).on ? "accent" : "fx"),
+    inId: saved.liveIn || "", dest: saved.liveDest || "", monId: saved.liveMonId || "", cableId: saved.liveCable || "", monitor: saved.liveMon ?? true, mode: saved.liveMode || ((saved.accent || {}).on ? "accent" : SOLO ? "ai" : "fx"), auto: saved.liveAuto ?? true,
     ai: { voice: "", quality: "balanced", ...(saved.liveAi || {}) }, aiRun: null, aiSay: null, test: "", testing: false, open: false, devices: { ins: [], outs: [] } };
   if (HOST !== "mynah" && live.mode === "ai") live.mode = "fx";
   const keepLive = (write = true) => {
-    Object.assign(st, { liveIn: live.inId, liveDest: live.dest, liveMonId: live.monId, liveCable: live.cableId, liveMon: live.monitor, liveMode: live.mode, liveAi: live.ai, accent: { ...live.accent, on: live.mode === "accent" }, liveSendPads: live.sendPads, holdClip: live.holdClip });
+    Object.assign(st, { liveIn: live.inId, liveDest: live.dest, liveMonId: live.monId, liveCable: live.cableId, liveMon: live.monitor, liveMode: live.mode, liveAuto: live.auto, liveAi: live.ai, accent: { ...live.accent, on: live.mode === "accent" }, liveSendPads: live.sendPads, holdClip: live.holdClip });
     if (write) save();
   };
   keepLive(false);   // so that saving anything else on the board doesn't forget these
@@ -1812,7 +1820,7 @@ const SFX = (() => {
   // ---------- live voice: what you say, in another voice, as you say it (speech to speech, no text) ----------
   const AI_SPEED = { fast: ["⚡ Quickest", "least delay, a bit rougher"], balanced: ["Balanced", "a good start"], best: ["✨ Best sound", "more delay"] };
   async function aiPost(what, body) {
-    const r = await fetch("/api/live/" + what, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const r = await fetch("/api/live/" + what, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: what === "stop" });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || "Live voice isn't available");
     return j;
@@ -1824,9 +1832,24 @@ const SFX = (() => {
     if (run && run.session) aiPost("stop", { session: run.session }).catch(() => {});
     if (run && !run.failed) aiSay("", "");
   }
+  // Mynah itself restarted (for example, its window was opened and took over): wait for it and carry on.
+  async function aiAgain(c, node, mine) {
+    aiSay("muted", "Lost Mynah for a moment. Reconnecting… (silent until it's back)");
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 1000));
+      if (!mine()) return true;
+      try { if ((await fetch("/api/status")).ok) { if (mine()) aiGo(c, node); return true; } } catch {}
+    }
+    return false;
+  }
   async function aiGo(c, node) {
     const run = (live.aiRun = { session: "", failed: false }), mine = () => live.on && live.ctx === c && live.aiRun === run;
-    const fail = (e) => { if (!mine()) return; run.failed = true; aiSay("sfx-warn", "⚠ " + (e.message || e) + " Nothing is being sent: your own voice stays private."); toast(e.message || String(e), true); };
+    const fail = async (e) => {
+      if (!mine() || run.failed) return;
+      if (e instanceof TypeError && await aiAgain(c, node, mine)) return;   // the server didn't answer at all
+      if (!mine()) return;
+      if (e instanceof TypeError) e = new Error("Mynah was closed. Close this window and open it again.");
+      run.failed = true; aiSay("sfx-warn", "⚠ " + (e.message || e) + " Nothing is being sent: your own voice stays private."); toast(e.message || String(e), true); };
     try {
       aiSay("muted", "Starting the live voice… (silent until it's ready)");
       const session = (await aiPost("start", { voice: live.ai.voice, quality: live.ai.quality })).session;
@@ -1886,10 +1909,11 @@ const SFX = (() => {
       <button class="btn sm primary" id="sfxAiInstall">⬇ Install live voice</button></div>`;
     return `<div class="row wrap" style="gap:8px 14px;align-items:center">
         <label class="small muted">Become <select id="sfxAiVoice"><option value="">Pick a voice…</option>${my.map((n) => `<option value="${esc(n)}">🐦 ${esc(n)}</option>`).join("")}</select></label>
+        ${(voice.status || {}).samplesMissing ? `<button class="btn sm" id="sfxSamples">🎁 Add sample voices</button>` : ""}
         <label class="small muted">Speed <select id="sfxAiQ">${Object.entries(AI_SPEED).map(([k, [n, t]]) => `<option value="${k}">${n} (${t})</option>`).join("")}</select></label>
       </div>
       ${aiStateHTML()}
-      <div class="small faint">Your speech is turned straight into the other voice as you talk: your words, timing and feeling stay, and nothing is written down or re-read. Your accent mostly stays too. ${my.length ? "" : "<b>Make a voice in Mynah first.</b> "}Only use voices you have permission to use.</div>`;
+      <div class="small faint">Your speech is turned straight into the other voice as you talk: your words, timing and feeling stay, and nothing is written down or re-read. Your accent mostly stays too. ${my.length ? "" : "<b>Add the sample voices, or make a voice in Mynah first.</b> "}Only use voices you have permission to use.</div>`;
   }
   // ---------- hold music: mute the mic and play a loop to whoever's listening ----------
   let holdTune = null;
@@ -2095,6 +2119,7 @@ const SFX = (() => {
         <button class="btn sm" id="sfxLiveHear" ${live.on ? "" : "disabled"} title="Records 4 seconds of exactly what goes out, then plays it back">🎧 Hear what they hear</button>
         <button class="btn sm" id="sfxLiveRec" ${live.on ? "" : "disabled"}>${live.rec && live.rec.state === "recording" ? "■ Stop recording" : "● Record"}</button>
       </div>
+      ${SOLO ? `<label class="row small" style="gap:8px;margin-top:10px"><input type="checkbox" id="sfxAuto1" ${live.auto ? "checked" : ""}> Go live by itself when this app opens</label>` : ""}
       ${STEP(1, "Your real microphone", `
         <select id="sfxLiveIn" aria-label="Your real microphone"><option value="">Windows default${defIn ? ` (${esc(clean(defIn))})` : ""}</option>${ins}</select>
         <div class="sfx-meter"><div id="sfxLiveMeter"></div></div>
@@ -2109,14 +2134,15 @@ const SFX = (() => {
         <label class="small muted">Play it in <select id="sfxLivePhones"><option value="">Windows default${defOut ? ` (${esc(clean(defOut))})` : ""}</option>${phones}</select></label>
         <div class="small muted">Use headphones, or the mic hears the speakers and it echoes.</div>`}
         ${isCable(defOut) ? `<div class="small sfx-warn">⚠ Windows is playing <u>all</u> its sound into the fake mic (its default speaker is ${esc(clean(defOut))}). In Windows Settings → System → Sound → Output, pick your headphones, or callers hear everything, including themselves.</div>` : ""}`)}
-      <details class="sfx-more" ${live.hold || live.moreOpen ? "open" : ""}><summary class="small">🎵 Hold music and pads</summary>
+      <details class="sfx-more" ${live.hold || live.moreOpen ? "open" : ""}><summary class="small">${SOLO ? "🎵 Hold music" : "🎵 Hold music and pads"}</summary>
       <div class="row wrap" style="gap:8px 12px;align-items:center;margin-top:8px">
         <button class="btn sm ${live.hold ? "danger" : ""}" id="sfxHold" title="Mute the mic and play hold music to whoever's listening">${live.hold ? "■ End hold music" : "🎵 Hold music"}</button>
         <label class="small muted">Music <select id="sfxHoldPick"><option value="">Built-in "please hold" tune</option>${loose().map((c) => `<option value="${esc(c.id)}">🎙 ${esc(c.name)}</option>`).join("")}<option value="__add">Add a music file…</option></select></label>
         <label class="sfx-sl" style="width:220px;margin:0"><span>Volume</span><input type="range" id="sfxHoldVol" min="0" max="1" step="0.05" value="${live.holdVol}"><b>${pc(live.holdVol)}</b></label>
-        <label class="row small" style="gap:6px" title="Pads you press (and auto-play) go out through the live output too, so the call hears them"><input type="checkbox" id="sfxLivePads" ${live.sendPads ? "checked" : ""}> Pads play into the mic</label>
+        <label class="row small" ${SOLO ? "hidden" : ""} style="gap:6px" title="Pads you press (and auto-play) go out through the live output too, so the call hears them"><input type="checkbox" id="sfxLivePads" ${live.sendPads ? "checked" : ""}> Pads play into the mic</label>
         <input type="file" id="sfxHoldIn" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac" hidden>
       </div></details>
+      ${SOLO ? `<details class="sfx-more" ${live.hotOpen ? "open" : ""} id="sfxHotMore"><summary class="small">⌨ Keyboard shortcuts in other apps</summary>${hotHTML()}</details>` : ""}
     </div>`;
   }
   // The fake microphone: Mynah talks into one end of a virtual cable; other apps list its other end as a mic.
@@ -2190,7 +2216,7 @@ const SFX = (() => {
     return `<div class="sfx-livefx">
       <div class="small ${none && live.mode === "fx" ? "sfx-warn" : "muted"}" style="margin-bottom:6px">${none
         ? live.mode !== "fx" ? "Add an effect on top, if you like:" : `⚠ Voice ${"AB"[live.deck]} has no effect, so you sound just like you. Pick one:`
-        : `Live effect: <b>${esc(fxLabel(d) || "custom")}</b> on Voice ${"AB"[live.deck]}. Change it here, or with the Effects sliders (the panel on the right).`}</div>
+        : `Live effect: <b>${esc(fxLabel(d) || "custom")}</b> on Voice ${"AB"[live.deck]}. ${SOLO ? "Fine-tune it in Mynah's Sound board." : "Change it here, or with the Effects sliders (the panel on the right)."}`}</div>
       <div class="chips">${LIVE_PRESETS.map((k) => `<button class="chip ${d.preset === k ? "on" : ""}" data-livefx="${k}">${esc(PRESETS[k][0])}</button>`).join("")}<button class="chip" data-livefx="none">None</button></div>
       <label class="small muted">Use the effect from <select id="sfxLiveDeck"><option value="0">Voice A</option><option value="1">Voice B</option></select></label>
     </div>`;
@@ -2217,7 +2243,7 @@ const SFX = (() => {
     const box = el && $("#sfxLive", el);
     if (!box) return;
     box.outerHTML = liveHTML();
-    wireLive();
+    wireLive(); if (SOLO) wireHot();
   }
   function wireLive() {
     if (!el || !$("#sfxLive", el)) return;
@@ -2232,6 +2258,17 @@ const SFX = (() => {
     el.querySelectorAll("[data-livemode]").forEach((b) => (b.onclick = () => { live.mode = b.dataset.livemode; live.aiSay = null; keepLive(); drawLive(); liveRefresh(); }));
     // Switching who hears it stops first, so a try-out never ends up in a call by accident.
     el.querySelectorAll("[data-livedest]").forEach((b) => (b.onclick = () => { if (b.dataset.livedest === live.dest) return; if (live.on) { liveStop(); toast("Stopped. Press 🎙 Go live when you're ready"); } live.dest = b.dataset.livedest; live.test = ""; keepLive(); drawLive(); }));
+    on("sfxSamples", "click", async (e) => {
+      e.target.disabled = true;
+      try {
+        const r = await fetch("/api/samples", { method: "POST", body: "{}" }), j = await r.json();
+        if (!r.ok) throw new Error(j.error || "Couldn't add the sample voices");
+        if (!live.ai.voice && j.added.length) { live.ai.voice = j.added[0]; keepLive(); }
+        await refreshStatus(); draw(); toast(`Added ${j.added.length} sample voices`);
+      } catch (err) { toast(err.message, true); e.target.disabled = false; }
+    });
+    on("sfxAuto1", "change", (e) => { live.auto = e.target.checked; keepLive(); });
+    on("sfxHotMore", "toggle", (e) => (live.hotOpen = e.target.open));
     on("sfxAiInstall", "click", async () => { try { await aiPost("install", {}); toast("The installer opened in its own window. When it says Done, come back here"); } catch (e) { toast(e.message, true); } });
     on("sfxCableAgain", "click", async () => { await listDevices(true); drawLive(); if (!cable()) toast("Still no fake mic. Did you restart the PC after installing?", true); });
     on("sfxCableTest", "click", testCable);
@@ -2297,7 +2334,23 @@ const SFX = (() => {
     playData(d);
   }
 
+  // The Mynah Live app: go live by itself, if everything it needs is there.
+  async function autoLive() {
+    if (!live.auto || live.on) return;
+    if (aiOn() && !(voice.status && voice.status.liveInstalled)) return;   // the panel shows the install button
+    if (aiOn() && !mynahVoices().includes(live.ai.voice)) { toast("Pick a voice in step 2, then press 🎙 Go live. Next time it starts by itself"); return; }
+    if (live.mode === "fx" && !fxActive(st.decks[live.deck].fx)) { toast("No voice or effect is picked, so it didn't go live by itself"); return; }
+    if (accentOn() && !live.accent.voice) return;
+    await liveStart();
+    const c = live.ctx;
+    setTimeout(() => {
+      if (!c || live.ctx !== c || c.state !== "suspended") return;   // a normal browser tab wants a click before it plays sound
+      toast("Click anywhere to start the sound");
+      document.addEventListener("pointerdown", () => c.resume().catch(() => {}), { once: true });
+    }, 800);
+  }
+  if (SOLO) window.addEventListener("pagehide", () => live.on && liveStop());
   async function openLive() { live.open = true; if (!live.devices.ins.length) await listDevices(true); draw(); }
-  return { liveCapture, openLive, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
+  return { liveCapture, openLive, autoLive, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
     synth, RECIPES, VOICES, applyFx, voiceChange, wav, randomFx, PRESETS, jamStart, jamStop, jams, st };
 })();

@@ -12,7 +12,7 @@ import traceback
 from pathlib import Path
 
 APP_DIR = Path(__file__).resolve().parent
-LOG = APP_DIR / ("log-server.txt" if "--server" in sys.argv else "log.txt")
+LOG = APP_DIR / ("log-server.txt" if "--server" in sys.argv else "log-live.txt" if "--live" in sys.argv else "log.txt")
 
 
 def open_log():
@@ -76,6 +76,11 @@ def main():
         return
 
     try:
+        if "--live" in sys.argv:
+            # The Mynah Live app: just the live voice page.
+            import voiceserver
+            voiceserver.run_live()
+            return
         window = None
         if "--classic" not in sys.argv:
             try:

@@ -1,0 +1,50 @@
+[
+  {
+    "name": "Ruby - warm US",
+    "about": "Warm, friendly American woman",
+    "file": "ruby.flac",
+    "transcript": "Good morning, and thanks for stopping by. I walked down to the harbor early today, just to watch the boats come in. The air smelled like salt and fresh bread. Would you believe a small dog followed me the whole way home? Honestly, it was the best part of my week."
+  },
+  {
+    "name": "Tessa - lively US",
+    "about": "Bright, energetic American woman",
+    "file": "tessa.flac",
+    "transcript": "Let me tell you what happened last Thursday. We were halfway up the hill when the weather changed, and nobody had packed a jacket. So we laughed, shared some hot chocolate, and waited under a huge oak tree. Do you know what? I would do it all again tomorrow."
+  },
+  {
+    "name": "Willow - soft US",
+    "about": "Soft, close and calm American woman",
+    "file": "willow.flac",
+    "transcript": "Here is the plan for this evening. First, we choose a good song and turn down the lights. Then we cook something simple, maybe rice with vegetables and a little ginger. After that, who knows? The night is young, and there is always another story to share."
+  },
+  {
+    "name": "Miles - friendly US",
+    "about": "Easygoing American man",
+    "file": "miles.flac",
+    "transcript": "Good morning, and thanks for stopping by. I walked down to the harbor early today, just to watch the boats come in. The air smelled like salt and fresh bread. Would you believe a small dog followed me the whole way home? Honestly, it was the best part of my week."
+  },
+  {
+    "name": "Grant - deep British",
+    "about": "Deep, slow British man",
+    "file": "grant.flac",
+    "transcript": "Here is the plan for this evening. First, we choose a good song and turn down the lights. Then we cook something simple, maybe rice with vegetables and a little ginger. After that, who knows? The night is young, and there is always another story to share."
+  },
+  {
+    "name": "Leo - upbeat US",
+    "about": "Younger, upbeat American man",
+    "file": "leo.flac",
+    "transcript": "Let me tell you what happened last Thursday. We were halfway up the hill when the weather changed, and nobody had packed a jacket. So we laughed, shared some hot chocolate, and waited under a huge oak tree. Do you know what? I would do it all again tomorrow."
+  },
+  {
+    "name": "Clara - British",
+    "about": "Clear, polished British woman",
+    "file": "clara.flac",
+    "transcript": "Let me tell you what happened last Thursday. We were halfway up the hill when the weather changed, and nobody had packed a jacket. So we laughed, shared some hot chocolate, and waited under a huge oak tree. Do you know what? I would do it all again tomorrow."
+  },
+  {
+    "name": "Hugh - British",
+    "about": "Calm British man, like a narrator",
+    "file": "hugh.flac",
+    "transcript": "Here is the plan for this evening. First, we choose a good song and turn down the lights. Then we cook something simple, maybe rice with vegetables and a little ginger. After that, who knows? The night is young, and there is always another story to share."
+  }
+]

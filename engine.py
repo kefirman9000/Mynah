@@ -606,6 +606,33 @@ class Engine:
         return sorted(p.name for p in VOICES_DIR.iterdir() if (p / "reference.wav").exists())
 
     @staticmethod
+    def sample_voices(missing_only=False):
+        """The computer-made voices that come with Mynah (samples/samples.json)."""
+        try:
+            items = json.loads((APP_DIR / "samples" / "samples.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        items = [s for s in items if (APP_DIR / "samples" / s["file"]).exists()]
+        return [s for s in items if not (VOICES_DIR / s["name"]).exists()] if missing_only else items
+
+    @classmethod
+    def add_samples(cls):
+        """Add the sample voices that aren't there yet. Returns their names."""
+        import soundfile as sf
+        added = []
+        for s in cls.sample_voices(missing_only=True):
+            y, sr = sf.read(str(APP_DIR / "samples" / s["file"]), dtype="float32")
+            d = VOICES_DIR / s["name"]
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "info.json").write_text(json.dumps(
+                {"name": s["name"], "files": 1, "seconds": round(len(y) / sr, 1), "cleaned": False, "sample": True,
+                 "notes": [s["about"], "computer-made sample voice"], "transcript": s["transcript"],
+                 "created": time.strftime("%Y-%m-%d %H:%M")}, indent=2), encoding="utf-8")
+            sf.write(str(d / "reference.wav"), y, sr)
+            added.append(s["name"])
+        return added
+
+    @staticmethod
     def clean_name(name):
         name = re.sub(r"[^\w\- ]+", "", (name or "").strip())
         return re.sub(r"\s+", " ", name)[:60]

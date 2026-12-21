@@ -53,7 +53,7 @@ window.fetch = (url, opts = {}) => {
     return Promise.resolve(new Response(JSON.stringify({ error: "Windows voices are in the AI Coding Manager's Sound board; here, use your Mynah voices" }), { status: 503, headers: { "Content-Type": "application/json" } }));
   const h = new Headers(opts.headers || {});
   h.delete("X-AICM-Token");
-  h.set("X-Mynah-Client", "Mynah Sound board");
+  h.set("X-Mynah-Client", window.MYNAH_LIVE_APP ? "Mynah Live" : "Mynah Sound board");
   return _fetch(u, { ...opts, headers: h });
 };
 const voice = { info: null, winVoices: [], status: null };
@@ -77,6 +77,7 @@ async function voiceReady() {
   for (let i = 0; i < 240; i++) {
     const inf = await refreshStatus();
     if (inf && inf.mynah.ready) return true;
+    if (inf && voice.status.lazy && !i) fetch("/api/load", { method: "POST", body: "{}" }).catch(() => {});   // Mynah Live: loaded only when needed
     if (!inf && i > 3) { toast("Mynah isn't running. Open Mynah, then try again", true); return false; }
     await new Promise((r) => setTimeout(r, 1000));
   }
@@ -103,7 +104,12 @@ async function boardStart() {
   const sig = () => mynahVoices().join("|") + "|" + !!(voice.status && voice.status.liveInstalled);
   let known = sig();
   SFX.toggle(true);
-  if (location.hash === "#live") SFX.openLive();
+  if (window.MYNAH_LIVE_APP) {
+    await SFX.openLive();
+    for (let i = 0; !voice.status && i < 20; i++) { await new Promise((r) => setTimeout(r, 500)); await refreshStatus(); }
+    SFX.draw();
+    SFX.autoLive();
+  } else if (location.hash === "#live") SFX.openLive();
   // new voices made in Mynah (and a finished live voice install) show up here
   setInterval(async () => { await refreshStatus(); const now = sig(); if (now !== known) { known = now; SFX.draw(); } }, 4000);
 }

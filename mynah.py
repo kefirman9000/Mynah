@@ -1751,6 +1751,12 @@ class MainWindow(*_BASE):
         self._build_lines(right)
         self._setup_dnd()
 
+        if not Engine.list_voices() and not self.settings.get("samples_added"):   # a new Mynah: something to try right away
+            try:
+                Engine.add_samples()
+                save_settings(samples_added=True)
+            except Exception as e:  # noqa: BLE001
+                print(f"[samples] {e}")
         self.refresh_voices()
         self.set_busy(True, "Starting the voice engine… The very first time it downloads a few GB — "
                             "just leave it open.")
@@ -1821,7 +1827,7 @@ class MainWindow(*_BASE):
                  ("merge", "🧬  Merge voices", "Blend voices, or build one from clean parts", self.open_merge),
                  ("convert", "🎭  Voice changer", "Re-voice a video or audio clip", self.open_convert),
                  ("board", "🎛  Sound board  ↗", "Grunts, laughs, yells… with effects", self.open_board),
-                 ("live", "🎙  Live mic  ↗", "Talk live in another voice, or use it as a mic in calls and apps", lambda: self.open_board(live=True))]
+                 ("live", "🎙  Live mic  ↗", "Talk live in another voice, also in calls", lambda: self.open_board(live=True))]
         for i, (key, text, tip, cmd) in enumerate(items):
             inner.grid_columnconfigure(i, weight=1, uniform="nav")
             cell = ctk.CTkFrame(inner, fg_color="transparent")
@@ -1874,6 +1880,7 @@ class MainWindow(*_BASE):
         self.rec_btn.pack(side="left", padx=5)
         self.files_btn = self.main_button(btns, "📁  Browse files", self.new_voice, width=150)
         self.files_btn.pack(side="left", padx=5)
+        self.soft_button(btns, "🎁  Sample voices", self.add_samples, width=140).pack(side="left", padx=5)
         if not self.dnd:
             self.drop_title.configure(text="🎵  Make a new voice")
 
@@ -2176,6 +2183,8 @@ class MainWindow(*_BASE):
 
     def on_server_request(self, info):
         who, what = info
+        if what == "adding sample voices":   # from the Live mic window
+            self.refresh_voices()
         if not self.busy:
             self.set_status(f"🔌 {what.capitalize()} for another app ({who})…")
 
@@ -2326,32 +2335,11 @@ class MainWindow(*_BASE):
 
     def open_board(self, live=False):
         """The Sound board: a window of its own (a web page served by the voice server)."""
-        import subprocess
-
         if not getattr(self, "server_on", False) and not self.voice_server_answers():
             messagebox.showinfo("Mynah", "The Sound board needs Mynah's voice server, which is still starting. "
                                          "Try again in a few seconds.")
             return
-        url = f"http://127.0.0.1:{voiceserver.PORT}/board/" + ("#live" if live else "")
-        exe = None
-        if sys.platform.startswith("win"):
-            import os
-            for base in (os.environ.get("ProgramFiles(x86)", ""), os.environ.get("ProgramFiles", ""), os.environ.get("LOCALAPPDATA", "")):
-                for rel in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
-                    p = Path(base) / rel
-                    if base and p.exists():
-                        exe = p
-                        break
-                if exe:
-                    break
-        if exe:
-            profile = TEMP_DIR / "board-window"
-            subprocess.Popen([str(exe), f"--app={url}", f"--user-data-dir={profile}", "--no-first-run",
-                              "--no-default-browser-check", "--autoplay-policy=no-user-gesture-required",
-                              "--window-size=1440,920"])
-        else:
-            import webbrowser
-            webbrowser.open(url)
+        voiceserver.open_window("#live" if live else "", "1440,920")
         self.set_status("🎛 The Sound board opened in its own window (keep Mynah open while you use it).", MUTED)
 
     def voice_server_answers(self):
@@ -2559,6 +2547,19 @@ class MainWindow(*_BASE):
             play_wav(Engine.reference_path(v))
         else:
             messagebox.showinfo("Mynah", "Make a voice first — drop audio or video files in step 1, or Record.")
+
+    def add_samples(self):
+        """Add the sample voices that come with Mynah (any you deleted come back too)."""
+        try:
+            added = Engine.add_samples()
+        except Exception as e:  # noqa: BLE001
+            messagebox.showerror("Sample voices", f"Couldn't add them.\n\n{e}")
+            return
+        if not added:
+            messagebox.showinfo("Sample voices", "You already have all the sample voices. They're in the voice menu.")
+            return
+        self.refresh_voices(select=added[0])
+        self.set_status(f"🎁 Added {len(added)} sample voice{'s' if len(added) > 1 else ''}. Pick one in step 1 and press ▶ Hear it.", OK_TEXT)
 
     def delete_voice(self):
         v = self.current_voice()
