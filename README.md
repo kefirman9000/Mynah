@@ -132,6 +132,18 @@ You can also click **Check for updates** (top right), or double-click `update.ba
 
 The 🎛 Sound board and 🎙 Live mic buttons open the Sound board in its own window: game voice sounds (grunts, laughs, yells…) with your voices or a built-in synth, effects, enhance, sound packs, and a live mic you can use in other apps. The page lives in `board/`; `sfx.js` and `sfx-live.js` are shared with the AI Coding Manager (copy them from its `ui/` folder when they change).
 
+## Live mic: talk in another voice, also in Google Voice
+
+Click **🎙 Live mic** and go down the three steps:
+
+1. **Your real microphone**: the one you talk into.
+2. **How you sound**: **🎭 Another voice, live** turns your speech into one of your Mynah voices while you talk (about half a second behind on a good graphics card). It needs an Nvidia graphics card and a one-time install (the panel has a button for it). Merged voices use their main voice. You can also keep your own voice and add effects, or pick **🗣 Re-spoken** to change your accent (slower).
+3. **Who hears it**: start with **🎧 Just me** and headphones. For calls, pick **📞 A call or another app**. This needs the free [VB-CABLE](https://vb-audio.com/Cable/): unzip it, right-click the setup, **Run as administrator**, then restart the PC. Press **Test the fake mic** to check it.
+
+**In Google Voice:** press **🎙 Go live** and keep that window open. On voice.google.com, click the headset icon at the top right, then pick **CABLE Output** as the microphone and your **headphones** as the speakers. Discord, Zoom, OBS and games work the same way.
+
+If it can't keep up, pick **⚡ Quickest** and close games or AI models that use the graphics card. Details are in `seedvc-live-log.txt`. Only use voices you have permission to use.
+
 ## Seed-VC (optional second voice changer model)
 
 Double-click `install-seedvc.bat` once (about 3 GB). It installs into `.venv-seedvc` with the Seed-VC code in `seed-vc/` (pinned version), and Mynah talks to it through `seedvc_worker.py`. Then pick **Seed-VC** as the model in the voice changer. Its log is `seedvc-log.txt`.

@@ -100,9 +100,10 @@ async function act(action, extra = {}) {
 }
 async function boardStart() {
   await refreshStatus();
-  let known = mynahVoices().join("|");
+  const sig = () => mynahVoices().join("|") + "|" + !!(voice.status && voice.status.liveInstalled);
+  let known = sig();
   SFX.toggle(true);
   if (location.hash === "#live") SFX.openLive();
-  // new voices made in Mynah show up here
-  setInterval(async () => { await refreshStatus(); const now = mynahVoices().join("|"); if (now !== known) { known = now; SFX.draw(); } }, 4000);
+  // new voices made in Mynah (and a finished live voice install) show up here
+  setInterval(async () => { await refreshStatus(); const now = sig(); if (now !== known) { known = now; SFX.draw(); } }, 4000);
 }

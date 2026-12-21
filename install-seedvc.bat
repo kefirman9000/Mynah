@@ -52,7 +52,8 @@ echo Testing...
 
 echo.
 echo ============================================
-echo   Done! In Mynah's voice changer, pick "Seed-VC" as the model.
+echo   Done! In Mynah's voice changer, pick "Seed-VC" as the model,
+echo   or open Live mic and pick "Another voice, live".
 echo   (The first time, it downloads its models, about 1.5 GB.)
 echo ============================================
 pause

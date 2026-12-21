@@ -893,11 +893,11 @@ const SFX = (() => {
 
   // ---------- playing and saving ----------
   function playData(d, onEnd, noLive) {
-    if (!noLive && typeof live !== "undefined" && live.on && live.sendPads && !live.outId) {   // live to the speakers: play it once, through the live output
+    if (!noLive && typeof live !== "undefined" && live.on && live.sendPads && !live.toApp) {   // live to the speakers: play it once, through the live output
       const h = liveSend(d);
       if (h) { const ms = (d.length / SR) * 1000; const t = setTimeout(() => onEnd && onEnd(), ms); return { pause() { clearTimeout(t); h.pause(); onEnd && onEnd(); } }; }
     }
-    if (!noLive && typeof live !== "undefined" && live.on && live.sendPads && live.outId) liveSend(d);   // and into the virtual mic / other output
+    if (!noLive && typeof live !== "undefined" && live.on && live.sendPads && live.toApp) liveSend(d);   // and into the virtual mic / other output
     const c = audioCtx(), b = c.createBuffer(1, d.length, SR);
     b.copyToChannel(d, 0);
     const s = c.createBufferSource(); s.buffer = b; s.connect(c.destination);
@@ -1681,8 +1681,33 @@ const SFX = (() => {
   }
 
   // ---------- live mic: talk through a deck's effect, and send it to other apps ----------
-  const live = { muted: false, accent: { on: false, voice: "", fx: true, ...(saved.accent || {}) }, winList: null, log: [], hold: false, holdVol: 0.5, holdClip: saved.holdClip || "", sendPads: saved.liveSendPads ?? true, on: false, ctx: null, stream: null, node: null, chain: null, mon: null, rec: null, level: 0, deck: 0, inId: saved.liveIn || "", outId: saved.liveOut || "", monitor: saved.liveMon ?? true, open: false, devices: { ins: [], outs: [] } };
-  const isCable = (label) => /cable input|vb-audio|voicemeeter input|virtual/i.test(label || "");
+  // mode: "fx" (your voice through effects), "ai" (turned into another voice as you talk) or "accent" (re-spoken).
+  // dest: "me" (just your headphones) or "app" (a fake microphone other apps can pick).
+  const live = { muted: false, accent: { voice: "", fx: true, ...(saved.accent || {}) }, winList: null, log: [], hold: false, holdVol: 0.5, holdClip: saved.holdClip || "", sendPads: saved.liveSendPads ?? true, on: false, ctx: null, stream: null, node: null, chain: null, mon: null, rec: null, level: 0, deck: 0,
+    inId: saved.liveIn || "", dest: saved.liveDest || "", monId: saved.liveMonId || "", cableId: saved.liveCable || "", monitor: saved.liveMon ?? true, mode: saved.liveMode || ((saved.accent || {}).on ? "accent" : "fx"),
+    ai: { voice: "", quality: "balanced", ...(saved.liveAi || {}) }, aiRun: null, aiSay: null, test: "", testing: false, open: false, devices: { ins: [], outs: [] } };
+  if (HOST !== "mynah" && live.mode === "ai") live.mode = "fx";
+  const keepLive = (write = true) => {
+    Object.assign(st, { liveIn: live.inId, liveDest: live.dest, liveMonId: live.monId, liveCable: live.cableId, liveMon: live.monitor, liveMode: live.mode, liveAi: live.ai, accent: { ...live.accent, on: live.mode === "accent" }, liveSendPads: live.sendPads, holdClip: live.holdClip });
+    if (write) save();
+  };
+  keepLive(false);   // so that saving anything else on the board doesn't forget these
+  Object.defineProperty(live, "toApp", { get: () => live.dest === "app" });
+  Object.defineProperty(live, "outId", { get: () => (live.dest === "app" ? live.cableId : live.monId) });
+  const isCable = (label) => /cable in|vb-audio|voicemeeter|blackhole|virtual audio/i.test(label || "");
+  // The first two entries the browser lists are aliases ("Default - …"), not devices of their own.
+  const real = (list) => list.filter((d) => d.deviceId && d.deviceId !== "default" && d.deviceId !== "communications");
+  const cables = () => real(live.devices.outs).filter((d) => isCable(d.label)).sort((a, b) => /cable input/i.test(b.label) - /cable input/i.test(a.label));
+  const cable = () => cables().find((d) => d.deviceId === live.cableId) || null;
+  // What the other end of a cable is called: that's what other apps list as a microphone.
+  const cableMic = (out) => {
+    if (!out) return null;
+    const cands = real(live.devices.ins).filter((d) => isCable(d.label));
+    const strip = (t) => t.replace(/\b(input|output|in|out)\b/gi, "").replace(/\s+/g, " ").trim().toLowerCase();
+    return (out.groupId && cands.find((d) => d.groupId === out.groupId)) || cands.find((d) => strip(d.label) === strip(out.label)) || null;
+  };
+  const cableMicName = (out) => { const m = cableMic(out); return m ? m.label : out ? out.label.replace(/\bInput\b/, "Output").replace(/\bIn\b/, "Out") : "CABLE Output"; };
+  const defaultIs = (list) => (list.find((d) => d.deviceId === "default") || list[0] || {}).label || "";
   async function listDevices(ask) {
     try {
       if (ask) { const s = await navigator.mediaDevices.getUserMedia({ audio: true }); s.getTracks().forEach((t) => t.stop()); }
@@ -1690,26 +1715,60 @@ const SFX = (() => {
       live.devices.ins = all.filter((d) => d.kind === "audioinput");
       live.devices.outs = all.filter((d) => d.kind === "audiooutput");
     } catch (e) { console.error(e); }
+    const cs = cables();
+    if (!live.dest) {   // first time, or settings from before 1.18
+      const old = saved.liveOut || "";
+      live.dest = cs.some((d) => d.deviceId === old) ? "app" : "me";
+      if (live.dest === "app") live.cableId = old; else live.monId = old;
+    }
+    if (live.devices.outs.some((d) => d.label)) {   // names are only known once the mic is allowed
+      if (!cable() && cs.length) live.cableId = cs[0].deviceId;
+      if (!live.devices.outs.some((d) => d.deviceId === live.monId)) live.monId = "";
+      if (!live.devices.ins.some((d) => d.deviceId === live.inId)) live.inId = "";
+    }
+    keepLive(false);
   }
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener)
+    navigator.mediaDevices.addEventListener("devicechange", async () => { if (live.open || live.on) { await listDevices(false); drawLive(); } });
+  const aiOn = () => live.mode === "ai", accentOn = () => live.mode === "accent";
   async function liveStart() {
-    if (live.on) return;
+    if (live.on || live.starting) return;
+    live.starting = true;
+    try { await liveGo(); } finally { live.starting = false; }
+  }
+  async function liveGo() {
+    if (!live.devices.ins.length) await listDevices(true);
+    const inLabel = live.inId ? (live.devices.ins.find((x) => x.deviceId === live.inId) || {}).label : defaultIs(live.devices.ins);
+    if (isCable(inLabel)) { toast("Step 1 is set to the fake mic itself. Pick your real microphone there", true); return; }
+    if (live.toApp && !cable()) { toast("There's no fake microphone on this PC yet. See step 3", true); return; }
+    if (aiOn() && !mynahVoices().includes(live.ai.voice)) { toast("Pick the voice to turn into first (step 2)", true); return; }
     const d = st.decks[live.deck];
     const m = deckMods(d, d.fx, d.synth, d.intensity, d.length), f = m.fx;
     try {
-      live.stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: live.inId ? { exact: live.inId } : undefined, echoCancellation: false, noiseSuppression: f.denoise > 0.05, autoGainControl: false } });
+      live.stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: live.inId ? { exact: live.inId } : undefined, echoCancellation: false, noiseSuppression: aiOn() || f.denoise > 0.05, autoGainControl: false } });
     } catch { toast("The microphone isn't available (or wasn't allowed)", true); return; }
-    const c = (live.ctx = new AudioContext({ latencyHint: "interactive" }));
+    const c = (live.ctx = new AudioContext(aiOn() ? { latencyHint: "interactive", sampleRate: 48000 } : { latencyHint: "interactive" }));
     try { await c.audioWorklet.addModule("sfx-live.js"); } catch (e) { toast("Live mode couldn't start: " + e.message, true); liveStop(); return; }
-    if (live.outId && c.setSinkId) { try { await c.setSinkId(live.outId); } catch { toast("Couldn't use that output; using the default speakers", true); } }
+    if (live.outId) {
+      try { await c.setSinkId(live.outId); }
+      catch {
+        if (live.toApp) { toast("Couldn't send sound to the fake mic. Open this window in Edge or Chrome, and check step 3", true); liveStop(); return; }
+        toast("Couldn't use those headphones; using the default speakers", true);
+      }
+    }
+    if (live.ctx !== c) return;   // stopped meanwhile
     const src = c.createMediaStreamSource(live.stream);
     const node = (live.node = new AudioWorkletNode(c, "aicm-live"));
     node.parameters.get("pitch").value = f.pitch + (f.speed !== 1 ? 0 : 0);
     node.parameters.get("shake").value = f.shake; node.parameters.get("rasp").value = f.rasp; node.parameters.get("gate").value = f.gate;
     node.parameters.get("growl").value = f.growl;
-    node.port.onmessage = (e) => { live.level = e.data; const b = el && $("#sfxLiveMeter", el); if (b) b.style.width = Math.min(100, e.data * 140) + "%"; };
+    const meter = (v) => { live.level = v; const b = el && $("#sfxLiveMeter", el); if (b) b.style.width = Math.min(100, v * 140) + "%"; };
+    if (!aiOn()) node.port.onmessage = (e) => meter(e.data);
     const micGain = (live.micGain = c.createGain());
     micGain.gain.value = live.hold || live.muted ? 0 : 1;
-    src.connect(node);
+    let conv = null;
+    if (aiOn()) { conv = new AudioWorkletNode(c, "mynah-live-convert"); src.connect(conv); conv.connect(node); conv.port.addEventListener("message", (e) => e.data.level !== undefined && meter(e.data.level)); conv.port.start(); }
+    else src.connect(node);
     // Body can't be reshaped live like on takes, so it's imitated with EQ: bigger = fuller and darker.
     const body = c.createBiquadFilter(), body2 = c.createBiquadFilter(), bs = clamp(f.size, 0.6, 1.6);
     body.type = "lowshelf"; body.frequency.value = 320; body.gain.value = bs < 1 ? (1 - bs) * 18 : -(bs - 1) * 10;
@@ -1722,15 +1781,18 @@ const SFX = (() => {
     const bus = (live.bus = c.createGain());
     ch.out.connect(vol); vol.connect(micGain); micGain.connect(bus); bus.connect(c.destination);
     // when the sound goes to a virtual cable, you can still hear yourself in your headphones
-    const outLabel = (live.devices.outs.find((o) => o.deviceId === live.outId) || {}).label || "";
-    if (live.monitor && isCable(outLabel)) {
+    if (live.monitor && live.toApp) {
       const md = c.createMediaStreamDestination(); bus.connect(md);
-      const a = new Audio(); a.srcObject = md.stream; a.play().catch(() => {}); live.mon = a;
+      const a = new Audio(); a.srcObject = md.stream; live.mon = a;
+      if (live.monId && a.setSinkId) await a.setSinkId(live.monId).catch(() => {});
+      if (live.ctx !== c) return;
+      a.play().catch(() => {});
     }
     live.on = true; live.fx = f;
-    if (!fxActive(d.fx) && d.emotion === "neutral" && Math.abs(d.age || 0) < 0.02) toast(`Voice ${"AB"[live.deck]} has no effect yet, so you'll sound like you. Pick an effect in the live panel`, true);
+    if (live.mode === "fx" && !fxActive(d.fx) && d.emotion === "neutral" && Math.abs(d.age || 0) < 0.02) toast(`Voice ${"AB"[live.deck]} has no effect yet, so you'll sound like you. Pick an effect, or another voice, in step 2`, true);
     if (live.hold) holdPlay();
-    if (live.accent.on) {
+    if (conv) aiGo(c, conv);
+    if (accentOn()) {
       live.micGain.gain.value = 0;   // your own voice isn't sent: the re-spoken one is
       if (!(await ensureMynahNow("to understand what you say"))) accentLog(`<span class="faint">⚠ Accents need Mynah to understand speech. Typing below still works.</span>`);
       else accentListen();
@@ -1739,12 +1801,95 @@ const SFX = (() => {
   }
   function liveStop() {
     live.on = false; clearTimeout(live.accentTimer);
+    aiEnd();
     try { live.stream && live.stream.getTracks().forEach((t) => t.stop()); } catch {}
     try { live.mon && (live.mon.pause(), (live.mon.srcObject = null)); } catch {}
     try { live.ctx && live.ctx.close(); } catch {}
     live.stream = live.ctx = live.node = live.mon = live.bus = live.micGain = live.holdSrc = null;
     if (live.rec && live.rec.state === "recording") live.rec.stop();
     drawLive();
+  }
+  // ---------- live voice: what you say, in another voice, as you say it (speech to speech, no text) ----------
+  const AI_SPEED = { fast: ["⚡ Quickest", "least delay, a bit rougher"], balanced: ["Balanced", "a good start"], best: ["✨ Best sound", "more delay"] };
+  async function aiPost(what, body) {
+    const r = await fetch("/api/live/" + what, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || "Live voice isn't available");
+    return j;
+  }
+  function aiSay(cls, text) { live.aiSay = text ? [cls, text] : null; const b = el && $("#sfxAiState", el); if (b) b.outerHTML = aiStateHTML(); }
+  const aiStateHTML = () => { const [c, t] = live.aiSay || ["muted", ""]; return `<div class="small ${c}" id="sfxAiState" role="status">${esc(t)}</div>`; };
+  function aiEnd() {
+    const run = live.aiRun; live.aiRun = null;
+    if (run && run.session) aiPost("stop", { session: run.session }).catch(() => {});
+    if (run && !run.failed) aiSay("", "");
+  }
+  async function aiGo(c, node) {
+    const run = (live.aiRun = { session: "", failed: false }), mine = () => live.on && live.ctx === c && live.aiRun === run;
+    const fail = (e) => { if (!mine()) return; run.failed = true; aiSay("sfx-warn", "⚠ " + (e.message || e) + " Nothing is being sent: your own voice stays private."); toast(e.message || String(e), true); };
+    try {
+      aiSay("muted", "Starting the live voice… (silent until it's ready)");
+      const session = (await aiPost("start", { voice: live.ai.voice, quality: live.ai.quality })).session;
+      if (!mine()) { aiPost("stop", { session }).catch(() => {}); return; }
+      run.session = session;
+      let s;
+      for (;;) {
+        s = await (await fetch("/api/live/status?session=" + session)).json();
+        if (!mine()) return;
+        if (s.state === "ready") break;
+        if (s.state !== "loading") throw new Error(s.error || "Live voice stopped.");
+        aiSay("muted", (s.stage || "Loading…") + " (silent until it's ready)");
+        await new Promise((r) => setTimeout(r, 500));
+        if (!mine()) return;
+      }
+      const q = [], blockMs = s.block / 48, skips = [];
+      let busy = false, ms = s.ms, lead = 40, shown = 0;
+      const show = () => {
+        const now = performance.now();
+        if (now - shown < 1000) return;
+        shown = now;
+        while (skips.length && now - skips[0] > 15000) skips.shift();
+        if (skips.length > 3) aiSay("sfx-warn", "⚠ This PC can't quite keep up, so bits get lost. Try ⚡ Quickest, or close games and AI models that use the graphics card.");
+        else aiSay("sfx-ok", `● You're ${live.ai.voice} now, about ${((blockMs + ms + s.delay + lead) / 1000).toFixed(1)} s behind you`);
+      };
+      const pump = async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          while (q.length && mine()) {
+            while (q.length > 2) { q.shift(); skips.push(performance.now()); }   // too far behind: drop the oldest
+            const x = q.shift(), pcm = new Int16Array(x.length);
+            for (let i = 0; i < x.length; i++) pcm[i] = Math.max(-1, Math.min(1, x[i])) * 32767;
+            const r = await fetch("/api/live/audio?session=" + session, { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: pcm });
+            if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Live voice stopped.");
+            const got = new Int16Array(await r.arrayBuffer());
+            if (!mine()) return;
+            const y = new Float32Array(got.length);
+            for (let i = 0; i < y.length; i++) y[i] = got[i] / 32768;
+            const took = +r.headers.get("X-Live-Ms") || 0;
+            if (took > 5) ms += (took - ms) * 0.1;   // silent blocks don't use the model
+            node.port.postMessage({ pcm: y }, [y.buffer]);
+            show();
+          }
+        } catch (e) { q.length = 0; node.port.onmessage = null; fail(e); }
+        busy = false;
+      };
+      node.port.onmessage = ({ data }) => { if (data.pcm) { q.push(data.pcm); pump(); } if (data.lead) lead = data.lead * 1000; };
+      node.port.postMessage({ block: s.block });
+      show();
+    } catch (e) { fail(e); }
+  }
+  function aiHTML() {
+    const my = mynahVoices(), a = live.ai, ready = voice.status && voice.status.liveInstalled;
+    if (voice.status && !ready) return `<div class="sfx-callout warn"><b>One-time setup (about 3 GB)</b>
+      <div class="small">Live voice uses Seed-VC, the same add-on as Mynah's voice changer. It needs an Nvidia graphics card.</div>
+      <button class="btn sm primary" id="sfxAiInstall">⬇ Install live voice</button></div>`;
+    return `<div class="row wrap" style="gap:8px 14px;align-items:center">
+        <label class="small muted">Become <select id="sfxAiVoice"><option value="">Pick a voice…</option>${my.map((n) => `<option value="${esc(n)}">🐦 ${esc(n)}</option>`).join("")}</select></label>
+        <label class="small muted">Speed <select id="sfxAiQ">${Object.entries(AI_SPEED).map(([k, [n, t]]) => `<option value="${k}">${n} (${t})</option>`).join("")}</select></label>
+      </div>
+      ${aiStateHTML()}
+      <div class="small faint">Your speech is turned straight into the other voice as you talk: your words, timing and feeling stay, and nothing is written down or re-read. Your accent mostly stays too. ${my.length ? "" : "<b>Make a voice in Mynah first.</b> "}Only use voices you have permission to use.</div>`;
   }
   // ---------- hold music: mute the mic and play a loop to whoever's listening ----------
   let holdTune = null;
@@ -1801,13 +1946,13 @@ const SFX = (() => {
       const { s, g } = live.holdSrc, t = live.ctx.currentTime;
       g.gain.cancelScheduledValues(t); g.gain.setValueAtTime(g.gain.value, t); g.gain.linearRampToValueAtTime(0, t + 1.8);   // fade out
       setTimeout(() => { try { s.stop(); } catch {} }, 1900);
-      if (!live.muted) live.micGain.gain.setTargetAtTime(1, t + 1.2, 0.15);   // your mic fades back in as the music goes
+      if (!live.muted && !accentOn()) live.micGain.gain.setTargetAtTime(1, t + 1.2, 0.15);   // your mic fades back in as the music goes
     }
     live.holdSrc = null;
   }
   function muteToggle() {
     live.muted = !live.muted;
-    if (live.micGain && live.ctx && !live.hold && !live.accent.on) live.micGain.gain.setTargetAtTime(live.muted ? 0 : 1, live.ctx.currentTime, 0.03);
+    if (live.micGain && live.ctx && !live.hold && !accentOn()) live.micGain.gain.setTargetAtTime(live.muted ? 0 : 1, live.ctx.currentTime, 0.03);
     drawLive();
     if (!isOpen() || document.hidden) toast(live.muted ? "🔇 Live mic muted" : "🎙 Live mic on");
   }
@@ -1857,13 +2002,13 @@ const SFX = (() => {
   }
   // Listen for phrases on the live mic: a phrase ends after a short pause.
   function accentListen() {
-    if (!live.on || !live.accent.on) return;
+    if (!live.on || !accentOn()) return;
     const c = live.ctx, an = c.createAnalyser();
     an.fftSize = 1024; c.createMediaStreamSource(live.stream).connect(an);
     const buf = new Float32Array(an.fftSize);
     let rec = null, chunks = [], heard = 0, quiet = 0, t0 = 0;
     const tick = () => {
-      if (!live.on || !live.accent.on) { if (rec && rec.state === "recording") rec.stop(); return; }
+      if (!live.on || !accentOn()) { if (rec && rec.state === "recording") rec.stop(); return; }
       an.getFloatTimeDomainData(buf);
       let m = 0; for (const v of buf) m = Math.max(m, Math.abs(v));
       const now = performance.now();
@@ -1914,7 +2059,7 @@ const SFX = (() => {
       if (b) b.textContent = "▶ Playing it back…";
       const was = live.micGain ? live.micGain.gain.value : 1;
       if (live.micGain) live.micGain.gain.value = 0;   // don't feed the playback back in
-      playData(normalize(trim(out), 0.9), () => { if (live.micGain && !live.hold && !live.accent.on) live.micGain.gain.value = was; if (b) { b.disabled = false; b.textContent = "🎧 Hear what they hear"; } }, true);
+      playData(normalize(trim(out), 0.9), () => { if (live.micGain && !live.hold && !accentOn()) live.micGain.gain.value = was; if (b) { b.disabled = false; b.textContent = "🎧 Hear what they hear"; } }, true);
     } catch (e) { toast(e.message || String(e), true); if (b) { b.disabled = false; b.textContent = "🎧 Hear what they hear"; } }
   }
   let liveTimer = 0;
@@ -1934,46 +2079,120 @@ const SFX = (() => {
     };
     r.start(); drawLive();
   }
+  const STEP = (n, t, body) => `<section class="sfx-step"><h4><span>${n}</span>${t}</h4><div>${body}</div></section>`;
+  const segHTML = (attr, cur, items) => `<div class="seg">${items.map(([k, t]) => `<button data-${attr}="${k}" aria-pressed="${cur === k}" class="${cur === k ? "on" : ""}">${t}</button>`).join("")}</div>`;
   function liveHTML() {
-    const ins = live.devices.ins.map((d) => `<option value="${esc(d.deviceId)}">${esc(d.label || "Microphone")}</option>`).join("");
-    const outs = live.devices.outs.map((d) => `<option value="${esc(d.deviceId)}">${isCable(d.label) ? "🎤 " : ""}${esc(d.label || "Speakers")}${isCable(d.label) ? " (virtual mic for other apps)" : ""}</option>`).join("");
-    const hasCable = live.devices.outs.some((d) => isCable(d.label));
+    const opt = (d, fallback) => `<option value="${esc(d.deviceId)}">${esc(d.label || fallback)}</option>`;
+    const ins = real(live.devices.ins).filter((d) => !isCable(d.label)).map((d) => opt(d, "Microphone")).join("");
+    const phones = real(live.devices.outs).filter((d) => !isCable(d.label)).map((d) => opt(d, "Speakers")).join("");
+    const defIn = defaultIs(live.devices.ins), defOut = defaultIs(live.devices.outs), clean = (t) => t.replace(/^Default - /, "");
+    const go = `<button class="btn ${live.on ? "danger" : "primary"}" id="sfxLiveGo">${live.on ? "■ Stop live" : "🎙 Go live"}</button>`;
+    const status = !live.on ? "Not live" : live.toApp ? "● Live: apps using the fake mic hear this" : "● Live: only you hear this";
     return `<div class="sfx-live" id="sfxLive">
       <div class="row wrap" style="gap:8px 12px;align-items:center">
-        <button class="btn ${live.on ? "danger" : "primary"}" id="sfxLiveGo">${live.on ? "■ Stop live" : "🎙 Go live"}</button>
-        <label class="small muted">Voice <select id="sfxLiveDeck"><option value="0">A</option><option value="1">B</option></select></label>
-        <label class="small muted">Mic <select id="sfxLiveIn"><option value="">Default</option>${ins}</select></label>
-        <label class="small muted">Send to <select id="sfxLiveOut"><option value="">Speakers / headphones</option>${outs}</select></label>
-        <label class="row small" style="gap:6px"><input type="checkbox" id="sfxLiveMon" ${live.monitor ? "checked" : ""}> Hear myself too</label>
-        <button class="btn sm" id="sfxLiveHear" ${live.on ? "" : "disabled"} title="Records 4 seconds of exactly what goes out, then plays it back. While you talk you also hear your real voice in your own head, which hides the effect.">🎧 Hear what they hear</button>
+        ${go}<b class="small ${live.on ? "sfx-ok" : "muted"}">${status}</b>
+        <button class="btn sm ${live.muted ? "danger" : ""}" id="sfxMute" ${live.on ? "" : "disabled"} title="Mute your voice (pads, hold music and re-spoken lines still go out)">${live.muted ? "🔇 Unmute" : "🔇 Mute"}</button>
+        <button class="btn sm" id="sfxLiveHear" ${live.on ? "" : "disabled"} title="Records 4 seconds of exactly what goes out, then plays it back">🎧 Hear what they hear</button>
         <button class="btn sm" id="sfxLiveRec" ${live.on ? "" : "disabled"}>${live.rec && live.rec.state === "recording" ? "■ Stop recording" : "● Record"}</button>
       </div>
+      ${STEP(1, "Your real microphone", `
+        <select id="sfxLiveIn" aria-label="Your real microphone"><option value="">Windows default${defIn ? ` (${esc(clean(defIn))})` : ""}</option>${ins}</select>
+        <div class="sfx-meter"><div id="sfxLiveMeter"></div></div>
+        ${!live.inId && isCable(defIn) ? `<div class="small sfx-warn">⚠ Windows' default mic is the fake one. Pick the microphone you talk into.</div>` : ""}`)}
+      ${STEP(2, "How you sound", `
+        ${segHTML("livemode", live.mode, [["fx", "🎚 My voice + effects"], ...(HOST === "mynah" ? [["ai", "🎭 Another voice, live"]] : []), ["accent", "🗣 Re-spoken (accents)"]])}
+        <div class="sfx-mode">${aiOn() ? aiHTML() : accentOn() ? accentHTML() : ""}</div>
+        ${liveFxHTML()}`)}
+      ${STEP(3, "Who hears it", `
+        ${segHTML("livedest", live.dest, [["me", "🎧 Just me (try it out)"], ["app", "📞 A call or another app"]])}
+        ${live.toApp ? appHTML(phones, defOut) : `
+        <label class="small muted">Play it in <select id="sfxLivePhones"><option value="">Windows default${defOut ? ` (${esc(clean(defOut))})` : ""}</option>${phones}</select></label>
+        <div class="small muted">Use headphones, or the mic hears the speakers and it echoes.</div>`}
+        ${isCable(defOut) ? `<div class="small sfx-warn">⚠ Windows is playing <u>all</u> its sound into the fake mic (its default speaker is ${esc(clean(defOut))}). In Windows Settings → System → Sound → Output, pick your headphones, or callers hear everything, including themselves.</div>` : ""}`)}
+      <details class="sfx-more" ${live.hold || live.moreOpen ? "open" : ""}><summary class="small">🎵 Hold music and pads</summary>
       <div class="row wrap" style="gap:8px 12px;align-items:center;margin-top:8px">
-        <button class="btn sm ${live.muted ? "danger" : ""}" id="sfxMute" ${live.on ? "" : "disabled"} title="Mute your voice (pads, hold music and accents still go out)">${live.muted ? "🔇 Unmute" : "🔇 Mute"}</button>
         <button class="btn sm ${live.hold ? "danger" : ""}" id="sfxHold" title="Mute the mic and play hold music to whoever's listening">${live.hold ? "■ End hold music" : "🎵 Hold music"}</button>
         <label class="small muted">Music <select id="sfxHoldPick"><option value="">Built-in "please hold" tune</option>${loose().map((c) => `<option value="${esc(c.id)}">🎙 ${esc(c.name)}</option>`).join("")}<option value="__add">Add a music file…</option></select></label>
         <label class="sfx-sl" style="width:220px;margin:0"><span>Volume</span><input type="range" id="sfxHoldVol" min="0" max="1" step="0.05" value="${live.holdVol}"><b>${pc(live.holdVol)}</b></label>
         <label class="row small" style="gap:6px" title="Pads you press (and auto-play) go out through the live output too, so the call hears them"><input type="checkbox" id="sfxLivePads" ${live.sendPads ? "checked" : ""}> Pads play into the mic</label>
         <input type="file" id="sfxHoldIn" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac" hidden>
-      </div>
-      ${accentHTML()}
-      ${liveFxHTML()}
-      <div class="sfx-meter"><div id="sfxLiveMeter"></div></div>
-      <div class="small muted">Talk and hear yourself through the deck's effect, live. Use headphones, or it will feed back. While you talk, your own head carries your real voice too, which hides the effect: press <b>🎧 Hear what they hear</b> to hear exactly what goes out. Live: every effect except Whisper, Crowd and Speed (those are for takes), and Body is imitated.</div>
-      <div class="small ${hasCable ? "muted" : ""}" style="margin-top:6px">${hasCable
-        ? `<b>As a microphone in other apps:</b> pick the 🎤 cable above under <b>Send to</b>, then choose <b>CABLE Output</b> as the microphone in Discord, OBS, Zoom, your game… Keep this window open while you use it.`
-        : `<b>Use it as a microphone in other apps</b> (Discord, OBS, games…): install the free <b>VB-CABLE</b> virtual audio cable once, restart this app, then pick it under <b>Send to</b>. <button class="link small" id="sfxGetCable">Get VB-CABLE</button>`}</div>
+      </div></details>
     </div>`;
+  }
+  // The fake microphone: Mynah talks into one end of a virtual cable; other apps list its other end as a mic.
+  function appHTML(phones, defOut) {
+    const cs = cables(), c = cable();
+    if (!c) return `<div class="sfx-callout warn"><b>You need a fake microphone first (free, one time)</b>
+      <ol class="small"><li><button class="link small" id="sfxGetCable">Download VB-CABLE</button> and unzip it (Extract all).</li>
+      <li>Right-click <b>VBCABLE_Setup_x64</b> → <b>Run as administrator</b> → Install.</li>
+      <li>Restart the PC, then come back here.</li></ol>
+      <button class="btn sm" id="sfxCableAgain">↻ I installed it, look again</button></div>`;
+    const mic = esc(cableMicName(c));
+    return `<div class="sfx-callout"><div>✅ Fake microphone found. In the other app, pick this as the <b>microphone</b>:</div>
+        <div class="sfx-micname">🎤 ${mic}</div>
+        ${cs.length > 1 ? `<label class="small muted">Use another cable <select id="sfxLiveCable">${cs.map((d) => `<option value="${esc(d.deviceId)}">${esc(d.label)}</option>`).join("")}</select></label>` : ""}
+        <div class="row wrap" style="gap:8px;align-items:center"><button class="btn sm" id="sfxCableTest" ${live.testing ? "disabled" : ""}>${live.on ? "Check it's hearing me" : "Test the fake mic"}</button><span class="small" id="sfxCableRes" role="status">${live.test}</span></div></div>
+      <details class="sfx-more" ${live.gvOpen === false ? "" : "open"} id="sfxGv"><summary class="small"><b>Google Voice</b>, step by step</summary>
+        <ol class="small"><li>Press <b>🎙 Go live</b> above and keep this window open.</li>
+        <li>Open <button class="link small" id="sfxOpenGv">voice.google.com</button> in Chrome or Edge and allow the microphone if it asks.</li>
+        <li>Click the <b>headset icon</b> at the top right.</li>
+        <li><b>Microphone</b>: pick <b>${mic}</b>. Talk: its little volume mark should move.</li>
+        <li><b>Speakers</b>: pick your <b>headphones</b>, never the CABLE one, or the caller hears an echo.</li>
+        <li>Make your call.</li></ol>
+        <div class="small muted">Discord, Zoom, OBS and games work the same: microphone = ${mic}, speakers = your headphones.</div></details>
+      <div class="row wrap" style="gap:8px 12px;align-items:center">
+        <label class="row small" style="gap:6px"><input type="checkbox" id="sfxLiveMon" ${live.monitor ? "checked" : ""}> Let me hear it too, in</label>
+        <select id="sfxLivePhones" aria-label="Your headphones" ${live.monitor ? "" : "disabled"}><option value="">Windows default${defOut ? ` (${esc(defOut.replace(/^Default - /, ""))})` : ""}</option>${phones}</select>
+        ${aiOn() || accentOn() ? `<span class="small muted">It comes back late, so on a call it's easier to talk with this off.</span>` : ""}
+      </div>`;
+  }
+  // Does sound put into the cable really come out as a microphone? Not live: beeps. Live: your own voice (no beeps in a call).
+  async function testCable() {
+    if (live.testing) return;
+    const out = cable(), set = (cls, t) => { live.test = `<span class="${cls}">${esc(t)}</span>`; const b = el && $("#sfxCableRes", el); if (b) b.innerHTML = live.test; };
+    live.testing = true;
+    const btn = el && $("#sfxCableTest", el); if (btn) btn.disabled = true;
+    let stream, c, play;
+    try {
+      const mic = cableMic(out), talk = live.on;
+      if (!mic) throw new Error("Its microphone end isn't listed. In Windows Settings → System → Sound → All sound devices, allow CABLE Output, then try again.");
+      set("muted", talk ? "Talk now…" : "Testing…");
+      stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: mic.deviceId }, echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+      c = new AudioContext();
+      const an = c.createAnalyser(); an.fftSize = 2048; c.createMediaStreamSource(stream).connect(an);
+      if (!talk) {
+        play = new AudioContext(); await play.setSinkId(out.deviceId);
+        const o = play.createOscillator(), g = play.createGain(); g.gain.value = 0.2; o.frequency.value = 660; o.connect(g); g.connect(play.destination); o.start();
+      }
+      const b = new Float32Array(an.fftSize);
+      let hits = 0;
+      for (const end = performance.now() + (talk ? 6000 : 2500); performance.now() < end && hits < 5;) {
+        await new Promise((r) => setTimeout(r, 60));
+        an.getFloatTimeDomainData(b);
+        let e = 0; for (const v of b) e += v * v;
+        if (Math.sqrt(e / b.length) > (talk ? 0.008 : 0.02)) hits++;
+      }
+      if (hits >= 5) set("sfx-ok", talk ? "✅ Your voice is coming out of the fake mic." : "✅ It works. Now go live and pick it in your app.");
+      else set("sfx-warn", talk ? "⚠ Nothing came out. Are you muted? Does the bar in step 1 move when you talk?" : "⚠ No sound came through. Restart the PC if you just installed VB-CABLE, and check that CABLE Output isn't muted in Windows sound settings.");
+    } catch (e) { set("sfx-warn", "⚠ " + (e.message || e)); }
+    finally {
+      live.testing = false;
+      try { stream && stream.getTracks().forEach((t) => t.stop()); } catch {}
+      try { c && c.close(); } catch {}
+      try { play && play.close(); } catch {}
+      const b2 = el && $("#sfxCableTest", el); if (b2) b2.disabled = false;
+    }
   }
   // Effects for the live voice, right in the live panel (they set the live deck's effect).
   const LIVE_PRESETS = ["robot", "demon", "monster", "orc", "goblin", "giant", "chipmunk", "alien", "ghost", "cyborg", "walkie", "radio", "phone", "megaphone", "cave", "retro"];
   function liveFxHTML() {
     const d = st.decks[live.deck], none = !fxActive(d.fx) && d.emotion === "neutral" && Math.abs(d.age || 0) < 0.02;
     return `<div class="sfx-livefx">
-      <div class="small ${none ? "sfx-warn" : "muted"}" style="margin-bottom:6px">${none
-        ? `⚠ Voice ${"AB"[live.deck]} has no effect, so you sound just like you. Pick one:`
+      <div class="small ${none && live.mode === "fx" ? "sfx-warn" : "muted"}" style="margin-bottom:6px">${none
+        ? live.mode !== "fx" ? "Add an effect on top, if you like:" : `⚠ Voice ${"AB"[live.deck]} has no effect, so you sound just like you. Pick one:`
         : `Live effect: <b>${esc(fxLabel(d) || "custom")}</b> on Voice ${"AB"[live.deck]}. Change it here, or with the Effects sliders (the panel on the right).`}</div>
       <div class="chips">${LIVE_PRESETS.map((k) => `<button class="chip ${d.preset === k ? "on" : ""}" data-livefx="${k}">${esc(PRESETS[k][0])}</button>`).join("")}<button class="chip" data-livefx="none">None</button></div>
+      <label class="small muted">Use the effect from <select id="sfxLiveDeck"><option value="0">Voice A</option><option value="1">Voice B</option></select></label>
     </div>`;
   }
   function accentHTML() {
@@ -1986,13 +2205,12 @@ const SFX = (() => {
     const noIndian = live.winList && !byCul["en-IN"];
     return `<div class="sfx-accent">
       <div class="row wrap" style="gap:8px 12px;align-items:center">
-        <label class="row small" style="gap:6px" title="You talk; the app writes it down and says it again in the voice you pick (with its accent), into the mic. About 1–2 seconds behind you."><input type="checkbox" id="sfxAccOn" ${a.on ? "checked" : ""}> <b>🗣 Accent</b> (re-speak me in)</label>
-        <select id="sfxAccVoice" style="max-width:300px"><option value="">${live.winList ? "Pick a voice…" : "Loading voices…"}</option>${opts}</select>
+        <select id="sfxAccVoice" aria-label="Voice to re-speak you in" style="max-width:300px"><option value="">${live.winList ? "Pick a voice…" : "Loading voices…"}</option>${opts}</select>
         <label class="row small" style="gap:6px"><input type="checkbox" id="sfxAccFx" ${a.fx ? "checked" : ""}> with the deck's effect</label>
       </div>
       <div class="row" style="gap:6px;margin-top:6px"><input id="sfxAccText" placeholder="Or type something to say into the mic in that voice…" style="flex:1"><button class="btn sm" id="sfxAccSay">▶ Say</button></div>
       <div class="small sfx-acclog" id="sfxAccLog">${live.log.map((l) => `<div>${l}</div>`).join("")}</div>
-      <div class="small faint">An accent can't be changed live like an effect, so you're re-spoken, about 1–2 seconds behind (understanding speech needs Mynah). ${noIndian ? `No Indian English voice here yet: add one in <b>Windows Settings → Time & language → Speech → Add voices → English (India)</b> (Heera, Ravi), then restart this app. ` : ""}Or clone someone with the accent you want in Mynah.</div>
+      <div class="small faint">What you say is written down and spoken again by the other voice, about 1–2 seconds behind. It's slower and loses your own delivery, but it's the way to change your accent, or to type instead of talk. ${noIndian ? `No Indian English voice here yet: add one in <b>Windows Settings → Time & language → Speech → Add voices → English (India)</b> (Heera, Ravi), then restart this app. ` : ""}Or clone someone with the accent you want in Mynah.</div>
     </div>`;
   }
   function drawLive() {
@@ -2003,16 +2221,26 @@ const SFX = (() => {
   }
   function wireLive() {
     if (!el || !$("#sfxLive", el)) return;
+    const on = (id, ev, fn) => { const x = $("#" + id, el); if (x) x["on" + ev] = fn; return x; };
+    const pick = (id, val, fn) => { const x = on(id, "change", (e) => { fn(e.target.value); keepLive(); live.test = ""; liveRefresh(); drawLive(); }); if (x) x.value = val; };
     $("#sfxLiveDeck", el).value = String(live.deck);
-    $("#sfxLiveIn", el).value = live.inId; $("#sfxLiveOut", el).value = live.outId;
-    if ($("#sfxLiveIn", el).value !== live.inId) live.inId = "";
-    if ($("#sfxLiveOut", el).value !== live.outId) live.outId = "";
-    const keep = () => { saved.liveIn = live.inId; saved.liveOut = live.outId; saved.liveMon = live.monitor; Object.assign(st, { liveIn: live.inId, liveOut: live.outId, liveMon: live.monitor }); save(); };
+    pick("sfxLiveIn", live.inId, (v) => (live.inId = v));
+    pick("sfxLivePhones", live.monId, (v) => (live.monId = v));
+    pick("sfxLiveCable", live.cableId, (v) => (live.cableId = v));
+    pick("sfxAiVoice", live.ai.voice, (v) => (live.ai.voice = v));
+    pick("sfxAiQ", live.ai.quality, (v) => (live.ai.quality = v));
+    el.querySelectorAll("[data-livemode]").forEach((b) => (b.onclick = () => { live.mode = b.dataset.livemode; live.aiSay = null; keepLive(); drawLive(); liveRefresh(); }));
+    // Switching who hears it stops first, so a try-out never ends up in a call by accident.
+    el.querySelectorAll("[data-livedest]").forEach((b) => (b.onclick = () => { if (b.dataset.livedest === live.dest) return; if (live.on) { liveStop(); toast("Stopped. Press 🎙 Go live when you're ready"); } live.dest = b.dataset.livedest; live.test = ""; keepLive(); drawLive(); }));
+    on("sfxAiInstall", "click", async () => { try { await aiPost("install", {}); toast("The installer opened in its own window. When it says Done, come back here"); } catch (e) { toast(e.message, true); } });
+    on("sfxCableAgain", "click", async () => { await listDevices(true); drawLive(); if (!cable()) toast("Still no fake mic. Did you restart the PC after installing?", true); });
+    on("sfxCableTest", "click", testCable);
+    on("sfxOpenGv", "click", () => act("open-url", { url: "https://voice.google.com/" }));
+    on("sfxGv", "toggle", (e) => (live.gvOpen = e.target.open));
+    const more = $("#sfxHold", el).closest("details"); more.ontoggle = () => (live.moreOpen = more.open);
     $("#sfxLiveGo", el).onclick = () => (live.on ? liveStop() : liveStart());
-    $("#sfxLiveDeck", el).onchange = (e) => { live.deck = +e.target.value; liveRefresh(); };
-    $("#sfxLiveIn", el).onchange = (e) => { live.inId = e.target.value; keep(); liveRefresh(); };
-    $("#sfxLiveOut", el).onchange = (e) => { live.outId = e.target.value; keep(); liveRefresh(); };
-    $("#sfxLiveMon", el).onchange = (e) => { live.monitor = e.target.checked; keep(); liveRefresh(); };
+    $("#sfxLiveDeck", el).onchange = (e) => { live.deck = +e.target.value; liveRefresh(); drawLive(); };
+    on("sfxLiveMon", "change", (e) => { live.monitor = e.target.checked; keepLive(); liveRefresh(); drawLive(); });
     $("#sfxLiveRec", el).onclick = liveRecord;
     $("#sfxLiveHear", el).onclick = liveHear;
     el.querySelectorAll("[data-livefx]").forEach((b) => (b.onclick = () => {
@@ -2020,13 +2248,14 @@ const SFX = (() => {
       if (live.on) toast(`Live: ${PRESETS[b.dataset.livefx][0]}. Press 🎧 Hear what they hear to check it`);
     }));
     if (!live.winList) loadWinList().then(() => drawLive());
-    const av = $("#sfxAccVoice", el); av.value = live.accent.voice; if (av.value !== live.accent.voice && live.winList) { live.accent.voice = ""; av.value = ""; }
-    const keepAcc = () => { st.accent = live.accent; save(); };
-    $("#sfxAccOn", el).onchange = (e) => { live.accent.on = e.target.checked; keepAcc(); if (live.accent.on && !live.accent.voice) toast("Pick the voice to re-speak you in"); liveRefresh(); };
-    av.onchange = (e) => { live.accent.voice = e.target.value; keepAcc(); };
-    $("#sfxAccFx", el).onchange = (e) => { live.accent.fx = e.target.checked; keepAcc(); };
-    const say = () => { const t = $("#sfxAccText", el).value.trim(); if (!t) return; if (!live.accent.voice) return toast("Pick a voice first", true); $("#sfxAccText", el).value = ""; respeak(t); };
-    $("#sfxAccSay", el).onclick = say; $("#sfxAccText", el).onkeydown = (e) => { if (e.key === "Enter") say(); };
+    const av = $("#sfxAccVoice", el);
+    if (av) {
+      av.value = live.accent.voice; if (av.value !== live.accent.voice && live.winList) { live.accent.voice = ""; av.value = ""; }
+      av.onchange = (e) => { live.accent.voice = e.target.value; keepLive(); };
+      $("#sfxAccFx", el).onchange = (e) => { live.accent.fx = e.target.checked; keepLive(); };
+      const say = () => { const t = $("#sfxAccText", el).value.trim(); if (!t) return; if (!live.accent.voice) return toast("Pick a voice first", true); $("#sfxAccText", el).value = ""; respeak(t); };
+      $("#sfxAccSay", el).onclick = say; $("#sfxAccText", el).onkeydown = (e) => { if (e.key === "Enter") say(); };
+    }
     $("#sfxHold", el).onclick = holdToggle;
     $("#sfxMute", el).onclick = muteToggle;
     const hp = $("#sfxHoldPick", el); hp.value = live.holdClip; if (hp.value !== live.holdClip) { live.holdClip = ""; hp.value = ""; }

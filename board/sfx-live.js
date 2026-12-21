@@ -61,3 +61,51 @@ class LiveVoice extends AudioWorkletProcessor {
   }
 }
 registerProcessor("aicm-live", LiveVoice);
+
+// Live voice (speech to speech): hands the microphone to the page in blocks, and plays the new voice
+// that comes back. Until something comes back it's silent: your own voice never slips through.
+class LiveConvert extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.cap = 48000 * 6; this.buf = new Float32Array(this.cap); this.r = 0; this.w = 0;   // running counts
+    this.block = 0; this.acc = null; this.n = 0;
+    this.lead = 0.04 * sampleRate; this.wait = 0; this.playing = false; this.last = 0; this.g = 0; this.level = 0; this.frame = 0;
+    this.port.onmessage = ({ data }) => {
+      if (data.block) { this.block = data.block; this.acc = new Float32Array(this.block); this.n = 0; }
+      if (data.pcm) this.take(data.pcm);
+    };
+  }
+  take(pcm) {
+    for (let i = 0; i < pcm.length; i++) this.buf[(this.w + i) % this.cap] = pcm[i];
+    this.w += pcm.length;
+    if (!this.playing) { this.playing = true; this.wait = Math.round(this.lead); }
+    // a hiccup made sound pile up: skip ahead, so you don't fall further and further behind
+    if (this.w - this.r > 2 * this.block + this.lead) { this.r = this.w - this.block - Math.round(this.lead); this.g = 0; }
+  }
+  process(inputs, outputs) {
+    const inp = inputs[0] && inputs[0][0], out = outputs[0][0];
+    if (inp) for (const v of inp) this.level = Math.max(this.level, Math.abs(v));
+    if ((this.frame++ & 7) === 0) { this.port.postMessage({ level: this.level }); this.level *= 0.5; }   // your real mic, for the bar
+    if (this.block) {
+      for (let i = 0; i < out.length; i++) {
+        this.acc[this.n++] = inp ? inp[i] : 0;
+        if (this.n === this.block) { this.port.postMessage({ pcm: this.acc }, [this.acc.buffer]); this.acc = new Float32Array(this.block); this.n = 0; }
+      }
+    }
+    for (let i = 0; i < out.length; i++) {
+      if (this.wait > 0) this.wait--;
+      else if (this.playing && this.r < this.w) {
+        this.g = Math.min(1, this.g + 0.004);
+        this.last = out[i] = this.buf[this.r++ % this.cap] * this.g;
+        continue;
+      } else if (this.playing) {   // ran dry: the next one waits a little longer
+        this.playing = false; this.g = 0;
+        this.lead = Math.min(0.2 * sampleRate, this.lead + 0.02 * sampleRate);
+        this.port.postMessage({ late: true, lead: this.lead / sampleRate });
+      }
+      this.last *= 0.97; out[i] = this.last;   // no click
+    }
+    return true;
+  }
+}
+registerProcessor("mynah-live-convert", LiveConvert);

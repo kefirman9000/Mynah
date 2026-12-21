@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.18.0
+- 🎙 Live mic: **🎭 Another voice, live**. Talk, and you come out as one of your Mynah voices while you're still talking. It goes straight from speech to speech: nothing is written down and read out again, so your words, timing and feeling stay. Pick **⚡ Quickest**, **Balanced** or **✨ Best sound**; the panel shows how far behind you it is. Needs an Nvidia graphics card and the Seed-VC add-on (the same one-time install as the voice changer; the first time, it downloads about 1.5 GB more).
+  - Silent until it's ready, and silent if something goes wrong: your own voice is never sent by accident.
+  - Effects still work on top, and so do mute, hold music and pads.
+- 🎙 Live mic: the panel is now three steps: **1 Your real microphone**, **2 How you sound**, **3 Who hears it** (just me, or a call or another app).
+  - **Fake microphone** for Google Voice, Discord, Zoom, OBS and games: Mynah finds VB-CABLE, tells you the exact name to pick in the other app, and walks you through Google Voice.
+  - **Test the fake mic** checks that sound really comes out of the other end.
+  - Warnings for the usual mix-ups: the fake mic picked as your own mic, or Windows playing all its sound into it.
+  - Pick which headphones you hear yourself in.
+- The old "Accent" option is now **🗣 Re-spoken**: slower, but it can change your accent.
+- Fix: the Live mic settings (microphone, output, accent voice) were forgotten after closing the window.
+- Fix: ending hold music while using Accent let your own voice through.
+
 ## 1.17.2
 - 🎭 Voice changer knobs no longer hurt the sound:
   - **🧼 Pure (knobs off)** button: hear the voice changer's result exactly as it came out, then add knobs one at a time.

@@ -1,0 +1,153 @@
+"""Live voice for the voice server: starts seedvc_live_worker.py and passes microphone blocks through it.
+
+One live session at a time; starting a new one ends the one before. The model stays loaded after
+stopping, so going live again is quick, until graphics memory is freed.
+"""
+
+import json
+import secrets
+import subprocess
+import sys
+import threading
+
+import numpy as np
+
+from engine import APP_DIR, seedvc_installed, seedvc_python
+
+REF_SR = 22050
+LOG = "seedvc-live-log.txt"
+# block: frames of 20 ms. The worker makes it longer when the PC needs more time than that.
+QUALITY = {"fast": {"block": 8, "steps": 4, "prompt": 3.0},
+           "balanced": {"block": 12, "steps": 6, "prompt": 5.0},
+           "best": {"block": 20, "steps": 10, "prompt": 8.0}}
+
+
+def installed():
+    return seedvc_installed() and (APP_DIR / "seedvc_live_worker.py").exists()
+
+
+class NotInstalled(RuntimeError):
+    pass
+
+
+class Ended(LookupError):
+    pass
+
+
+class LiveVoice:
+    def __init__(self):
+        self.proc = None
+        self.io = threading.Lock()      # one request to the worker at a time
+        self.lock = threading.Lock()    # guards the session fields below
+        self.session, self.state, self.stage, self.error, self.info = None, "off", "", "", {}
+
+    # ------------------------------------------------------------ session
+    def start(self, voice, quality, get_ref, device="auto"):
+        """Returns a session id at once; status() tells when it's ready."""
+        if not installed():
+            raise NotInstalled("Live voice needs a one-time install (about 3 GB).")
+        opts = QUALITY.get(quality) or QUALITY["balanced"]
+        sid = secrets.token_hex(8)
+        with self.lock:
+            self.session, self.state, self.stage, self.error, self.info = sid, "loading", "Starting…", "", {}
+        threading.Thread(target=self._open, args=(sid, voice, opts, get_ref, device), daemon=True).start()
+        return sid
+
+    def _set(self, sid, **kw):
+        with self.lock:
+            if self.session == sid:
+                self.__dict__.update(kw)
+
+    def _open(self, sid, voice, opts, get_ref, device):
+        try:
+            ref = np.asarray(get_ref(), dtype="<f4")
+            # the recording is part of the key, so a voice saved again under the same name is noticed
+            key = f"{voice}|{len(ref)}|{float(np.sum(np.abs(ref))):.3f}"
+            with self.io:
+                if self.session != sid:
+                    return
+                if self.proc is None or self.proc.poll() is not None:
+                    self._spawn(device)
+                msg, _ = self._ask({"cmd": "open", "key": key, **opts}, ref.tobytes(), lambda m: self._set(sid, stage=m))
+            self._set(sid, state="ready", stage="", info={k: msg[k] for k in ("block", "ms", "delay", "device")})
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            self._set(sid, state="error", stage="", error=str(e) or type(e).__name__)
+
+    def status(self, sid):
+        with self.lock:
+            if not sid or sid != self.session:
+                return {"state": "ended"}
+            return {"state": self.state, "stage": self.stage, "error": self.error, **self.info}
+
+    def audio(self, sid, data):
+        """One block of 16-bit sound at 48 kHz -> (the same in the new voice, ms the model took)."""
+        with self.lock:
+            if not sid or sid != self.session:
+                raise Ended("This live session ended (another one started).")
+            if self.state != "ready":
+                raise RuntimeError(self.error or "Live voice isn't ready yet.")
+            if len(data) != self.info["block"] * 2:
+                raise ValueError("Wrong block size.")
+        x = np.frombuffer(data, dtype="<i2").astype("<f4") / 32768.0
+        try:
+            with self.io:
+                if self.session != sid:     # stopped while waiting its turn
+                    raise Ended("This live session ended.")
+                msg, out = self._ask({"cmd": "audio"}, x.tobytes())
+        except Ended:
+            raise
+        except Exception as e:  # noqa: BLE001
+            self._set(sid, state="error", error=str(e))
+            raise
+        y = np.clip(np.frombuffer(out, dtype="<f4"), -1, 1)
+        return (y * 32767).astype("<i2").tobytes(), msg["ms"]
+
+    def stop(self, sid):
+        with self.lock:
+            if sid and sid == self.session:
+                self.session, self.state, self.stage, self.error, self.info = None, "off", "", "", {}
+
+    @property
+    def active(self):
+        return self.session is not None and self.state in ("loading", "ready")
+
+    # ------------------------------------------------------------ worker
+    def _spawn(self, device):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+        with open(APP_DIR / LOG, "w", encoding="utf-8") as log:
+            self.proc = subprocess.Popen([str(seedvc_python()), "-u", str(APP_DIR / "seedvc_live_worker.py"), device],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
+                                         cwd=str(APP_DIR), creationflags=flags)
+
+    def _ask(self, req, data=b"", on_stage=None):
+        gone = RuntimeError(f"The live voice stopped unexpectedly. Details are in {LOG}.")
+        try:
+            self.proc.stdin.write((json.dumps({**req, "bytes": len(data)}) + "\n").encode() + data)
+            self.proc.stdin.flush()
+        except OSError:
+            raise gone from None
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise gone
+            msg = json.loads(line)
+            if "stage" in msg:
+                if on_stage:
+                    on_stage(msg["stage"])
+                continue
+            if not msg.get("ok"):
+                raise RuntimeError(msg.get("error") or "Live voice failed.")
+            out = self.proc.stdout.read(msg.get("bytes") or 0)
+            if len(out) != (msg.get("bytes") or 0):
+                raise gone
+            return msg, out
+
+    def close(self):
+        """Free its graphics memory (does nothing while someone is live)."""
+        if self.active:
+            return
+        proc, self.proc = self.proc, None
+        if proc and proc.poll() is None:
+            proc.kill()

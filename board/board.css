@@ -650,3 +650,22 @@ label.chip input { margin: 0; }
 .sfx-acclog > div:not(:first-child) { opacity: .55; }
 .sfx-livefx { margin-top: 10px; }
 .sfx-warn { color: var(--warn); font-weight: 600; }
+.sfx-step { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 6px 16px; padding: 14px 0; border-top: 1px solid var(--line); margin-top: 12px; }
+.sfx-step + .sfx-step { margin-top: 0; }
+.sfx-step h4 { margin: 0; font-size: 13.5px; display: flex; gap: 8px; align-items: flex-start; line-height: 22px; }
+.sfx-step h4 span { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: var(--accent); color: #fff; font-size: 12px; }
+.sfx-step > div { display: grid; gap: 8px; justify-items: start; min-width: 0; }
+.sfx-step select { max-width: 100%; }
+.sfx-step .sfx-meter { width: min(320px, 100%); margin: 0; }
+.sfx-step .sfx-accent { margin: 0; padding: 0; border: 0; }
+.sfx-step .sfx-livefx { margin: 0; }
+.sfx-step .sfx-livefx .chips { margin-bottom: 8px; }
+.sfx-mode { display: grid; gap: 8px; justify-items: start; width: 100%; }
+.sfx-mode:empty { display: none; }
+.sfx-callout { display: grid; gap: 8px; justify-items: start; padding: 10px 12px; border-radius: 10px; background: var(--ok-soft); }
+.sfx-callout.warn { background: var(--warn-soft); }
+.sfx-callout ol, .sfx-more ol { margin: 4px 0; padding-left: 20px; display: grid; gap: 4px; }
+.sfx-micname { font-weight: 650; font-size: 15px; user-select: all; }
+.sfx-more summary { cursor: pointer; }
+.sfx-ok { color: var(--ok); font-weight: 600; }
+@media (max-width: 700px) { .sfx-step { grid-template-columns: 1fr; } }

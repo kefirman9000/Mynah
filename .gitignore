@@ -9,5 +9,9 @@ __pycache__/
 log-server.txt
 .venv-qwen/
 qwen-log.txt
+.venv-seedvc/
+seed-vc/
+seedvc-log.txt
+seedvc-live-log.txt
 pronunciations.json
 settings.json

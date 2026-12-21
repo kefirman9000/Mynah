@@ -12,6 +12,10 @@ without permission, and Mynah never gives that permission.
     POST /api/mp3      body: a WAV file -> audio/mpeg
     POST /api/convert?voice=NAME   body: a short WAV (up to 30 s) -> WAV of it re-voiced as NAME
                        (the voice changer: speech, grunts, laughs… keep their timing and feeling)
+    POST /api/live/start {"voice", "quality": "fast"|"balanced"|"best"} -> {"session"}   live voice (speech to speech)
+    GET  /api/live/status?session=ID   -> {"state": "loading"|"ready"|"error"|"ended", "stage", "block", …}
+    POST /api/live/audio?session=ID    body: `block` samples, 16-bit 48 kHz mono -> the same, in the new voice
+    POST /api/live/stop {"session"}    POST /api/live/install   opens the one-time installer
     POST /api/unload   free graphics memory now (loads again when next needed)
     POST /api/device   {"device": "cuda"|"cpu"|"auto"}  where the models run
     POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
@@ -40,7 +44,7 @@ MAX_TEXT = 4000
 MAX_AUDIO = 60 << 20  # 60 MB of uploaded audio
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 BOARD_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
-FEATURES = ["board", "speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural", "convert"]
+FEATURES = ["board", "speak", "warm", "listen", "mp3", "unload", "device", "engine", "soundtags", "natural", "convert", "live"]
 MAX_CONVERT_SECS = 30
 
 
@@ -256,6 +260,7 @@ class VoiceServer:
         self.warming = None
         self.switching = None
         self.load_error = ""
+        self._live = None
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -347,9 +352,19 @@ class VoiceServer:
             self._listener = stt.Listener()
         return self._listener
 
+    @property
+    def live(self):
+        if self._live is None:
+            import livevoice
+
+            self._live = livevoice.LiveVoice()
+        return self._live
+
     # ------------------------------------------------------------ work
     def status(self):
         from engine import ENGINES, SOUND_TAGS, STYLES, Engine, qwen_installed, saved_engine
+
+        import livevoice
 
         loaded = self.engine.ready
         current = self.engine.engine_name if loaded else (self.engine.wanted or saved_engine())
@@ -362,7 +377,7 @@ class VoiceServer:
                 "device": self.engine.device if loaded else None, "prefer": self.engine.prefer or "auto",
                 "listenLoaded": self._listener is not None and self._listener.pipe is not None,
                 "warming": self.warming, "voices": Engine.list_voices(), "styles": list(STYLES),
-                "features": FEATURES, "background": self.background}
+                "features": FEATURES, "liveInstalled": livevoice.installed(), "background": self.background}
 
     def _voice(self, name):
         from engine import Engine
@@ -457,6 +472,25 @@ class VoiceServer:
         res = audiofx.normalize_peak(res, 0.9)
         return wav_bytes(res, out_sr)
 
+    def live_start(self, req):
+        """Live voice: start turning the microphone into a saved voice. Doesn't need the text engine."""
+        import livevoice
+
+        voice = self._voice(req.get("voice"))
+        device = "cpu" if self.engine.prefer == "cpu" else "auto"
+        return self.live.start(voice, str(req.get("quality") or ""),
+                               lambda: self.engine.voice_audio(voice, livevoice.REF_SR), device)
+
+    @staticmethod
+    def live_install():
+        import subprocess
+        import sys
+
+        from engine import APP_DIR
+        if not sys.platform.startswith("win"):
+            raise ValueError("The installer (install-seedvc.bat) is for Windows.")
+        subprocess.Popen(["cmd", "/c", "start", "", str(APP_DIR / "install-seedvc.bat")], cwd=str(APP_DIR))
+
     def warm(self, req):
         from engine import STYLES
 
@@ -527,6 +561,8 @@ class VoiceServer:
 
     def unload(self):
         self.engine.unload()
+        if self._live is not None:
+            self._live.close()
         if self._listener is not None:
             self._listener.unload()
 
@@ -541,17 +577,24 @@ class VoiceServer:
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "Mynah"
+            disable_nagle_algorithm = True   # small live-voice replies go out at once
 
             def log_message(self, fmt, *args):  # quiet: only errors go to the log
                 pass
 
-            def _send(self, code, body, ctype="application/json"):
+            def _query(self, name):
+                from urllib.parse import parse_qs, urlparse
+                return (parse_qs(urlparse(self.path).query).get(name) or [""])[0]
+
+            def _send(self, code, body, ctype="application/json", headers=None):
                 if isinstance(body, (dict, list)):
                     body = json.dumps(body).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                for k, v in (headers or {}).items():
+                    self.send_header(k, str(v))
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -582,6 +625,8 @@ class VoiceServer:
                     return
                 if self.path.split("?")[0] == "/api/status":
                     return self._send(200, server.status())
+                if self.path.split("?")[0] == "/api/live/status":
+                    return self._send(200, server.live.status(self._query("session")))
                 if self.path.split("?")[0] == "/api/sfx/hotkeys/wait":
                     since = 0
                     if "since=" in self.path:
@@ -604,6 +649,9 @@ class VoiceServer:
                 path = self.path.split("?")[0]
                 client = str(self.headers.get("X-Mynah-Client"))[:40]
                 try:
+                    if path == "/api/live/audio":
+                        out, ms = server.live.audio(self._query("session"), self._body(1 << 20))
+                        return self._send(200, out, "application/octet-stream", {"X-Live-Ms": ms})
                     if path == "/api/sfx/save":
                         from urllib.parse import parse_qs, urlparse
                         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
@@ -644,6 +692,20 @@ class VoiceServer:
                         import os
                         threading.Timer(0.3, lambda: os._exit(0)).start()
                         return None
+                    if path == "/api/live/start":
+                        import livevoice
+                        if server.on_request:
+                            server.on_request(client, "live voice")
+                        try:
+                            return self._send(200, {"session": server.live_start(req)})
+                        except livevoice.NotInstalled as e:
+                            return self._send(409, {"error": str(e), "needInstall": True})
+                    if path == "/api/live/stop":
+                        server.live.stop(str(req.get("session") or ""))
+                        return self._send(200, {"ok": True})
+                    if path == "/api/live/install":
+                        server.live_install()
+                        return self._send(200, {"ok": True})
                     if path == "/api/speak":
                         if server.on_request:
                             server.on_request(client, "speaking")

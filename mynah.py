@@ -1821,7 +1821,7 @@ class MainWindow(*_BASE):
                  ("merge", "🧬  Merge voices", "Blend voices, or build one from clean parts", self.open_merge),
                  ("convert", "🎭  Voice changer", "Re-voice a video or audio clip", self.open_convert),
                  ("board", "🎛  Sound board  ↗", "Grunts, laughs, yells… with effects", self.open_board),
-                 ("live", "🎙  Live mic  ↗", "Talk through effects, accents, a mic for other apps", lambda: self.open_board(live=True))]
+                 ("live", "🎙  Live mic  ↗", "Talk live in another voice, or use it as a mic in calls and apps", lambda: self.open_board(live=True))]
         for i, (key, text, tip, cmd) in enumerate(items):
             inner.grid_columnconfigure(i, weight=1, uniform="nav")
             cell = ctk.CTkFrame(inner, fg_color="transparent")
