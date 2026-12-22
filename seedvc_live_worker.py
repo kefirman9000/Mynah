@@ -8,6 +8,8 @@ Protocol: a JSON line, followed by `bytes` bytes of sound (float32, mono) when i
   <- {"stage": "..."} (any number of these)   then   {"ok": true, "block": 11520, "ms": 90, "delay": 100}
   -> {"cmd": "audio", "bytes": N}  + one block at 48000 Hz
   <- {"ok": true, "bytes": N, "ms": 85}  + one block at 48000 Hz
+  -> {"cmd": "set", "gate": -45 | null, "hold": 240, "steps": 6, "cfg": 0.7}   any of them, while live
+  <- {"ok": true}
   -> {"cmd": "quit"}
 """
 
@@ -22,6 +24,19 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 SEED = HERE / "seed-vc"
 MAX_BLOCK = 40      # frames of 20 ms: past 0.8 s it's no longer "live"
+
+
+def tune(model, stream, req):
+    """Settings that can change while talking."""
+    if "steps" in req:
+        model.steps = int(min(30, max(1, int(req["steps"]))))
+    if "cfg" in req:
+        model.cfg = float(min(1.0, max(0.0, float(req["cfg"]))))
+    if stream is not None:
+        if "gate" in req:
+            stream.gate_db = None if req["gate"] is None else float(min(-5.0, max(-90.0, float(req["gate"]))))
+        if "hold" in req:
+            stream.hold = int(min(100, max(0, round(float(req["hold"]) / 20))))
 
 
 class TooSlow(RuntimeError):
@@ -239,18 +254,23 @@ def main():
                     dev = want if want in ("cuda", "cpu") else ("cuda" if torch.cuda.is_available() else "cpu")
                     model = LiveModel(dev, lambda m: send({"stage": m}))
                 send({"stage": "Getting the voice ready…"})
-                model.steps, model.cfg = int(req.get("steps", 6)), float(req.get("cfg", 0.7))
+                tune(model, None, {"steps": req.get("steps", 6), "cfg": req.get("cfg", 0.7)})
                 secs = float(req.get("prompt", 5))
                 model.set_voice(trim_ref(data, model.sr, secs), f"{req.get('key')}|{secs}")
                 stream, took = pick_block(model.convert, int(req.get("block", 12)),
                                           lambda bf: VoiceStream(model.convert, bf))
+                tune(model, stream, {k: req[k] for k in ("gate", "hold") if k in req})
                 send({"ok": True, "block": stream.block, "ms": round(took * 1000), "delay": DELAY_MS, "device": str(model.dev)})
             elif cmd == "audio":
                 if stream is None:
                     raise RuntimeError("Live voice isn't started.")
                 t = time.perf_counter()
                 out = stream.push(data).astype("<f4").tobytes()
-                send({"ok": True, "bytes": len(out), "ms": round((time.perf_counter() - t) * 1000)}, out)
+                send({"ok": True, "bytes": len(out), "ms": round((time.perf_counter() - t) * 1000),
+                      "db": round(stream.last_db, 1), "thr": round(stream.threshold(), 1), "talk": not stream.skipped}, out)
+            elif cmd == "set":
+                tune(model, stream, req) if model is not None else None
+                send({"ok": True})
             else:
                 send({"ok": False, "error": f"unknown command {cmd}"})
         except EOFError:

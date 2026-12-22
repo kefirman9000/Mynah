@@ -1766,6 +1766,7 @@ class MainWindow(*_BASE):
         self.voice_server = voiceserver.VoiceServer(
             self.engine, updater.local_version(),
             on_request=lambda who, what: self.events.put(("server_request", (who, what))))
+        self.voice_server.on_updated = lambda version: self.events.put(("updated", version))   # updated from Mynah Live
         self.server_on = False
         self.run_bg(self._start_server_and_engine)
         self.after(100, self.poll)

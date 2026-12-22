@@ -79,7 +79,7 @@ def main():
         if "--live" in sys.argv:
             # The Mynah Live app: just the live voice page.
             import voiceserver
-            voiceserver.run_live()
+            voiceserver.run_live(attach="--attach" in sys.argv)
             return
         window = None
         if "--classic" not in sys.argv:

@@ -37,9 +37,14 @@ class VoiceStream:
         self.fade_in = np.sin(0.5 * np.pi * t) ** 2
         self.levels = []        # recent loudness (dB per frame), to learn how loud the room is
         self.skipped = False    # the last block had no talking, so the model wasn't used
+        self.gate_db = None     # the threshold: None learns it from the room, or a fixed level in dB
+        self.hold = 12          # frames the gate stays open after a word
+        self.last_db = -100.0   # loudest frame of the newest block, for the level meter
 
     # ---- only talking goes through the model: it would turn room noise into mumbling
     def threshold(self):
+        if self.gate_db is not None:
+            return float(self.gate_db)
         if len(self.levels) < 25:
             return -50.0
         return float(np.clip(np.percentile(self.levels, 10) + 9.0, -58.0, -38.0))
@@ -48,11 +53,12 @@ class VoiceStream:
         """0..1 for each frame of the part being made: is someone talking there?"""
         x = self.ring.reshape(self.total, F)
         db = 10 * np.log10(np.mean(x * x, axis=1) + 1e-10)
+        self.last_db = float(np.max(db[-self.bf:]))
         self.levels = (self.levels + [v for v in db[-self.bf:].tolist() if v > -90])[-750:]   # the last 15 s
         loud = db > self.threshold()
         talk = loud & (np.roll(loud, 1) | np.append(loud[1:], False))   # one loud frame alone is a click, not talking
         first = LEFT
-        return np.array([1.0 if talk[max(0, i - 12): i + 2].any() else 0.0   # stay open 240 ms after a word
+        return np.array([1.0 if talk[max(0, i - self.hold): i + 2].any() else 0.0   # stay open a little after a word
                          for i in range(first, first + self.out_frames)], dtype=np.float32)
 
     def push(self, x):

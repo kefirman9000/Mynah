@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.18.2
+- ⬇ **Updates inside Mynah Live**: it checks quietly when it opens and shows **Update now** when there's a new version, with **What's new**. The version and **Check for updates** are at the bottom. After updating, it restarts itself in the same window and goes live again. If Mynah's main window is open, Mynah asks to restart instead. If an update needs new packages, `Mynah Live.bat` installs them the next time it opens.
+- 🎚 Live voice: **Threshold and fine-tuning** (in Mynah Live and Live mic, under the voice picker):
+  - **Threshold**: sound quieter than this counts as silence, so room noise doesn't turn into mumbling. It still sets itself by default; untick that to set it yourself. A level meter shows where your voice is and where the threshold sits, and whether it's hearing you.
+  - **Release** (how long it keeps listening after you stop), **Mic boost**, **Output** volume and **Reduce background noise**.
+  - **Sound quality**: **Smoothness** (chunk size, against delay), **Detail**, **Likeness** and **Voice sample** length. The speed picker shows **Custom** once you change these.
+  - Threshold, release, detail, likeness, boost and output change while you talk. Smoothness, voice sample and noise reduction restart the voice for a second. **Back to the defaults** undoes everything.
+
 ## 1.18.1
 - 🎙 **Mynah Live**, a small app with just the live voice: double-click **`Mynah Live.bat`**. It goes live by itself with your last voice and settings (untick **Go live by itself when this app opens** if you'd rather press the button). It doesn't load the big speech model, so it opens faster and leaves more graphics memory, and it closes completely with its window. It shares voices and settings with Mynah.
 - 🎁 **Sample voices**: eight ready-made voices to try, American and British, women and men, from soft to deep. Press **🎁 Sample voices** in step 1, or **Add sample voices** in Live mic. New installs get them automatically. They're computer-made (with Kokoro, Apache 2.0), not real people. They work everywhere: SPEAK, the voice changer, merging and live.

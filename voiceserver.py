@@ -15,6 +15,7 @@ without permission, and Mynah never gives that permission.
     POST /api/live/start {"voice", "quality": "fast"|"balanced"|"best"} -> {"session"}   live voice (speech to speech)
     GET  /api/live/status?session=ID   -> {"state": "loading"|"ready"|"error"|"ended", "stage", "block", …}
     POST /api/live/audio?session=ID    body: `block` samples, 16-bit 48 kHz mono -> the same, in the new voice
+    POST /api/live/tune {"session", "tuning": {"gate", "hold", "steps", "cfg"}}   change while talking
     POST /api/live/stop {"session"}    POST /api/live/install   opens the one-time installer
     POST /api/load     load the speech model now (the Mynah Live app starts without it)
     POST /api/samples  add the sample voices that come with Mynah -> {"added": [...]}
@@ -22,6 +23,8 @@ without permission, and Mynah never gives that permission.
     POST /api/device   {"device": "cuda"|"cpu"|"auto"}  where the models run
     POST /api/engine   {"engine": "Chatterbox"|"Chatterbox Turbo"|"Qwen3-TTS"}  switch the voice engine
                        (Turbo makes sound tags like [laugh] [sigh] [gasp] real; other engines skip them)
+    GET  /api/update/check   -> {"current", "latest", "available", "notes", "owner": "live"|"mynah"}
+    POST /api/update/apply   GET /api/update/status -> {"state": "idle"|"working"|"restarting"|"mynah"|"reopen"|"error", "msg"}
     POST /api/quit     stops a background server (only when started with --server)
     POST /api/sfx/hotkeys {"on", "mods"}  hotkeys in any app (Windows); GET /api/sfx/hotkeys/wait?since=N
     GET  /board/       the Sound board page (board/ folder; the same Sound board as the AI Coding Manager)
@@ -264,6 +267,9 @@ class VoiceServer:
         self.load_error = ""
         self._live = None
         self.lazy = False                   # Mynah Live: load the speech model only when something needs it
+        self.live_app = False               # this server belongs to the Mynah Live app (not Mynah's window)
+        self.on_updated = None              # callback(version) once an update is installed
+        self.update = {"state": "idle", "msg": ""}
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -330,6 +336,40 @@ class VoiceServer:
             print(f"[server] ready on {device}")
 
         threading.Thread(target=run, daemon=True).start()
+
+    def update_check(self):
+        import updater
+        return {**updater.check(), "owner": "live" if self.live_app else "mynah"}
+
+    def update_apply(self):
+        """Install the newest version in the background; update_status() tells how it goes."""
+        if self.update["state"] in ("working", "restarting"):
+            return
+        self.update = {"state": "working", "msg": "Starting the update…"}
+
+        def work():
+            import updater
+            try:
+                new = updater.apply_update(progress=lambda m: self.update.update(msg=m))
+            except Exception as e:  # noqa: BLE001
+                self.update = {"state": "error", "msg": f"The update didn't work. Try again later, or run update.bat. ({e})"}
+                return
+            venv = updater.APP_DIR / ".venv" / "installed-requirements.txt"
+            try:
+                needs_setup = (updater.APP_DIR / "requirements.txt").read_bytes() != venv.read_bytes()
+            except OSError:
+                needs_setup = False
+            if needs_setup and self.live_app:
+                self.update = {"state": "reopen", "version": new,
+                               "msg": f"Updated to {new}. It needs to install a few things: close this window and open Mynah Live again."}
+            elif not self.live_app:
+                self.update = {"state": "mynah", "version": new,
+                               "msg": f"Updated to {new}. Mynah's main window is open: say yes there to restart, then this page reloads."}
+            else:
+                self.update = {"state": "restarting", "version": new, "msg": f"Updated to {new}. Restarting…"}
+            if self.on_updated and not (needs_setup and self.live_app):     # Mynah's own restart installs them
+                threading.Timer(0.8, self.on_updated, args=(new,)).start()   # time for the page to read the news
+        threading.Thread(target=work, daemon=True).start()
 
     def need_engine(self):
         if self.ready:
@@ -489,7 +529,7 @@ class VoiceServer:
         voice = self._voice(req.get("voice"))
         device = "cpu" if self.engine.prefer == "cpu" else "auto"
         return self.live.start(voice, str(req.get("quality") or ""),
-                               lambda: self.engine.voice_audio(voice, livevoice.REF_SR), device)
+                               lambda: self.engine.voice_audio(voice, livevoice.REF_SR), device, req.get("tuning") or {})
 
     @staticmethod
     def live_install():
@@ -635,6 +675,13 @@ class VoiceServer:
                     return
                 if self.path.split("?")[0] == "/api/status":
                     return self._send(200, server.status())
+                if self.path.split("?")[0] == "/api/update/status":
+                    return self._send(200, server.update)
+                if self.path.split("?")[0] == "/api/update/check":
+                    try:
+                        return self._send(200, server.update_check())
+                    except Exception as e:  # noqa: BLE001
+                        return self._send(502, {"error": f"Couldn't check for updates (are you online?) {e}"})
                 if self.path.split("?")[0] == "/api/live/status":
                     return self._send(200, server.live.status(self._query("session")))
                 if self.path.split("?")[0] == "/api/sfx/hotkeys/wait":
@@ -660,8 +707,10 @@ class VoiceServer:
                 client = str(self.headers.get("X-Mynah-Client"))[:40]
                 try:
                     if path == "/api/live/audio":
-                        out, ms = server.live.audio(self._query("session"), self._body(1 << 20))
-                        return self._send(200, out, "application/octet-stream", {"X-Live-Ms": ms})
+                        out, m = server.live.audio(self._query("session"), self._body(1 << 20))
+                        return self._send(200, out, "application/octet-stream",
+                                          {"X-Live-Ms": m["ms"], "X-Live-Db": m.get("db", -100), "X-Live-Thr": m.get("thr", -50),
+                                           "X-Live-Talk": int(bool(m.get("talk")))})
                     if path == "/api/sfx/save":
                         from urllib.parse import parse_qs, urlparse
                         q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
@@ -716,6 +765,12 @@ class VoiceServer:
                             return self._send(200, {"session": server.live_start(req)})
                         except livevoice.NotInstalled as e:
                             return self._send(409, {"error": str(e), "needInstall": True})
+                    if path == "/api/update/apply":
+                        server.update_apply()
+                        return self._send(200, {"ok": True})
+                    if path == "/api/live/tune":
+                        server.live.tune(str(req.get("session") or ""), req.get("tuning") or {})
+                        return self._send(200, {"ok": True})
                     if path == "/api/live/stop":
                         server.live.stop(str(req.get("session") or ""))
                         return self._send(200, {"ok": True})
@@ -825,10 +880,15 @@ def window_closed(alive, quiet, opened_for):
     return quiet > 6
 
 
-def run_live():
+def run_live(attach=False):
     """--live: the Mynah Live app. Only the live voice page; the speech model isn't loaded.
-    Uses the Mynah that's already open if there is one, and quits when its window closes."""
+    Uses the Mynah that's already open if there is one, and quits when its window closes.
+
+    attach (--attach): the new version after an update. Serves the window the old one opened, and quits when
+    the old one (still watching the window) closes its end of stdin, or when the page stops asking."""
     import os
+    import subprocess
+    import sys
     import urllib.request
 
     import updater
@@ -838,6 +898,51 @@ def run_live():
         Engine.add_samples()
     srv = VoiceServer(Engine(), updater.local_version(), background=True)
     srv.lazy = True
+    srv.live_app = True
+    child = []
+
+    def free_gpu():
+        if srv._live is not None and srv._live.proc is not None:  # noqa: SLF001
+            srv._live.proc.kill()  # noqa: SLF001
+
+    def restart(_version):
+        """After an update: hand the window to the new code."""
+        free_gpu()
+        srv.httpd.shutdown()
+        srv.httpd.server_close()
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+        watched = proc is not None
+        child.append(subprocess.Popen([sys.executable, str(updater.APP_DIR / "launch.py"), "--live", "--attach", *(["--watched"] if watched else [])],
+                                      cwd=str(updater.APP_DIR), creationflags=flags,
+                                      stdin=subprocess.PIPE if watched else subprocess.DEVNULL))
+        if not watched:     # nothing for this one to watch: the new one watches the page itself
+            os._exit(0)
+    srv.on_updated = restart
+
+    if attach:
+        for _ in range(40):     # the old one is letting go of the port
+            if srv.start():
+                break
+            time.sleep(0.25)
+        else:
+            raise RuntimeError(f"Couldn't take over port {PORT} after the update.")
+        srv.last_used = time.time()
+        if "--watched" in sys.argv:     # the old one watches the window and closes our stdin when it goes
+            def parent_gone():
+                try:
+                    while os.read(0, 1024):
+                        pass
+                except OSError:
+                    return      # no usable stdin: the page's silence decides instead
+                free_gpu()
+                os._exit(0)
+            threading.Thread(target=parent_gone, daemon=True).start()
+        proc = None
+        while True:
+            time.sleep(2)
+            if time.time() - srv.last_used > 100:   # the page stopped asking (it asks every 4 s)
+                free_gpu()
+                os._exit(0)
     if not srv.start():
         try:
             req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/status", headers={"X-Mynah-Client": "Mynah Live"})
@@ -855,7 +960,13 @@ def run_live():
     while True:
         time.sleep(2)
         now = time.time()
+        if child:   # updated: the new version serves the page, this one only watches the window
+            if child[-1].poll() is not None or proc.poll() is not None:
+                if child[-1].poll() is None:
+                    child[-1].stdin.close()     # tells the new one the window is gone
+                    time.sleep(1)
+                os._exit(0)
+            continue
         if window_closed(None if proc is None else proc.poll() is None, now - srv.last_used, now - t0):
-            if srv._live is not None and srv._live.proc is not None:  # noqa: SLF001
-                srv._live.proc.kill()  # noqa: SLF001
+            free_gpu()
             os._exit(0)

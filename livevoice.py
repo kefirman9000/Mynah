@@ -22,6 +22,27 @@ QUALITY = {"fast": {"block": 8, "steps": 4, "prompt": 3.0},
            "best": {"block": 20, "steps": 10, "prompt": 8.0}}
 
 
+def clean(t):
+    """Settings from the page, checked and in the units the worker wants."""
+    out, num = {}, lambda k, lo, hi: min(hi, max(lo, float(t[k])))
+    try:
+        if t.get("block") is not None:
+            out["block"] = int(round(num("block", 100, 800) / 20))     # ms -> frames
+        if t.get("steps") is not None:
+            out["steps"] = int(num("steps", 2, 20))
+        if t.get("cfg") is not None:
+            out["cfg"] = num("cfg", 0, 1)
+        if t.get("prompt") is not None:
+            out["prompt"] = num("prompt", 2, 10)
+        if t.get("hold") is not None:
+            out["hold"] = num("hold", 0, 1500)
+        if "gate" in t:
+            out["gate"] = None if t["gate"] in (None, "auto", "") else num("gate", -80, -10)
+    except (TypeError, ValueError):
+        raise ValueError("A live voice setting isn't a number.") from None
+    return out
+
+
 def installed():
     return seedvc_installed() and (APP_DIR / "seedvc_live_worker.py").exists()
 
@@ -42,11 +63,13 @@ class LiveVoice:
         self.session, self.state, self.stage, self.error, self.info = None, "off", "", "", {}
 
     # ------------------------------------------------------------ session
-    def start(self, voice, quality, get_ref, device="auto"):
-        """Returns a session id at once; status() tells when it's ready."""
+    def start(self, voice, quality, get_ref, device="auto", tuning=None):
+        """Returns a session id at once; status() tells when it's ready. tuning: any of block (ms), steps,
+        cfg, prompt (s), gate (dB or None), hold (ms); the rest come from the quality."""
         if not installed():
             raise NotInstalled("Live voice needs a one-time install (about 3 GB).")
-        opts = QUALITY.get(quality) or QUALITY["balanced"]
+        opts = dict(QUALITY.get(quality) or QUALITY["balanced"], cfg=0.7)
+        opts.update(clean(tuning or {}))
         sid = secrets.token_hex(8)
         with self.lock:
             self.session, self.state, self.stage, self.error, self.info = sid, "loading", "Starting…", "", {}
@@ -102,7 +125,19 @@ class LiveVoice:
             self._set(sid, state="error", error=str(e))
             raise
         y = np.clip(np.frombuffer(out, dtype="<f4"), -1, 1)
-        return (y * 32767).astype("<i2").tobytes(), msg["ms"]
+        return (y * 32767).astype("<i2").tobytes(), msg
+
+    def tune(self, sid, tuning):
+        """Change the threshold, release, detail or likeness while talking."""
+        t = {k: v for k, v in clean(tuning).items() if k in ("gate", "hold", "steps", "cfg")}
+        with self.lock:
+            if not sid or sid != self.session:
+                raise Ended("This live session ended.")
+            ready = self.state == "ready"
+        if t and ready:
+            with self.io:
+                if self.session == sid:
+                    self._ask({"cmd": "set", **t})
 
     def stop(self, sid):
         with self.lock:

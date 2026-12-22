@@ -109,6 +109,7 @@ async function boardStart() {
     for (let i = 0; !voice.status && i < 20; i++) { await new Promise((r) => setTimeout(r, 500)); await refreshStatus(); }
     SFX.draw();
     SFX.autoLive();
+    setTimeout(() => SFX.updCheck(false), 3000);   // quietly: a banner shows if there's a new version
   } else if (location.hash === "#live") SFX.openLive();
   // new voices made in Mynah (and a finished live voice install) show up here
   setInterval(async () => { await refreshStatus(); const now = sig(); if (now !== known) { known = now; SFX.draw(); } }, 4000);

@@ -1691,9 +1691,16 @@ const SFX = (() => {
   // ---------- live mic: talk through a deck's effect, and send it to other apps ----------
   // mode: "fx" (your voice through effects), "ai" (turned into another voice as you talk) or "accent" (re-spoken).
   // dest: "me" (just your headphones) or "app" (a fake microphone other apps can pick).
+  // Live voice settings. block, steps and prompt come from the speed preset unless changed.
+  const AI_PRESET = { fast: { block: 160, steps: 4, prompt: 3 }, balanced: { block: 240, steps: 6, prompt: 5 }, best: { block: 400, steps: 10, prompt: 8 } };
+  const AI_DEFAULT = { gate: "auto", hold: 240, gain: 1, vol: 1, denoise: true, cfg: 0.7 };
+  function aiFix(a) {
+    a = { voice: "", quality: "balanced", ...(a || {}) };
+    return { ...AI_DEFAULT, ...(AI_PRESET[a.quality] || AI_PRESET.balanced), ...a };
+  }
   const live = { muted: false, accent: { voice: "", fx: true, ...(saved.accent || {}) }, winList: null, log: [], hold: false, holdVol: 0.5, holdClip: saved.holdClip || "", sendPads: saved.liveSendPads ?? true, on: false, ctx: null, stream: null, node: null, chain: null, mon: null, rec: null, level: 0, deck: 0,
     inId: saved.liveIn || "", dest: saved.liveDest || "", monId: saved.liveMonId || "", cableId: saved.liveCable || "", monitor: saved.liveMon ?? true, mode: saved.liveMode || ((saved.accent || {}).on ? "accent" : SOLO ? "ai" : "fx"), auto: saved.liveAuto ?? true,
-    ai: { voice: "", quality: "balanced", ...(saved.liveAi || {}) }, aiRun: null, aiSay: null, test: "", testing: false, open: false, devices: { ins: [], outs: [] } };
+    ai: aiFix(saved.liveAi), aiRun: null, aiSay: null, test: "", testing: false, open: false, devices: { ins: [], outs: [] } };
   if (HOST !== "mynah" && live.mode === "ai") live.mode = "fx";
   const keepLive = (write = true) => {
     Object.assign(st, { liveIn: live.inId, liveDest: live.dest, liveMonId: live.monId, liveCable: live.cableId, liveMon: live.monitor, liveMode: live.mode, liveAuto: live.auto, liveAi: live.ai, accent: { ...live.accent, on: live.mode === "accent" }, liveSendPads: live.sendPads, holdClip: live.holdClip });
@@ -1753,7 +1760,7 @@ const SFX = (() => {
     const d = st.decks[live.deck];
     const m = deckMods(d, d.fx, d.synth, d.intensity, d.length), f = m.fx;
     try {
-      live.stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: live.inId ? { exact: live.inId } : undefined, echoCancellation: false, noiseSuppression: aiOn() || f.denoise > 0.05, autoGainControl: false } });
+      live.stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: live.inId ? { exact: live.inId } : undefined, echoCancellation: false, noiseSuppression: aiOn() ? live.ai.denoise !== false : f.denoise > 0.05, autoGainControl: false } });
     } catch { toast("The microphone isn't available (or wasn't allowed)", true); return; }
     const c = (live.ctx = new AudioContext(aiOn() ? { latencyHint: "interactive", sampleRate: 48000 } : { latencyHint: "interactive" }));
     try { await c.audioWorklet.addModule("sfx-live.js"); } catch (e) { toast("Live mode couldn't start: " + e.message, true); liveStop(); return; }
@@ -1775,7 +1782,11 @@ const SFX = (() => {
     const micGain = (live.micGain = c.createGain());
     micGain.gain.value = live.hold || live.muted ? 0 : 1;
     let conv = null;
-    if (aiOn()) { conv = new AudioWorkletNode(c, "mynah-live-convert"); src.connect(conv); conv.connect(node); conv.port.addEventListener("message", (e) => e.data.level !== undefined && meter(e.data.level)); conv.port.start(); }
+    if (aiOn()) {
+      conv = new AudioWorkletNode(c, "mynah-live-convert");
+      const gin = (live.aiIn = c.createGain()), gout = (live.aiOut = c.createGain());
+      gin.gain.value = live.ai.gain; gout.gain.value = live.ai.vol;
+      src.connect(gin); gin.connect(conv); conv.connect(gout); gout.connect(node); conv.port.addEventListener("message", (e) => e.data.level !== undefined && meter(e.data.level)); conv.port.start(); }
     else src.connect(node);
     // Body can't be reshaped live like on takes, so it's imitated with EQ: bigger = fuller and darker.
     const body = c.createBiquadFilter(), body2 = c.createBiquadFilter(), bs = clamp(f.size, 0.6, 1.6);
@@ -1813,7 +1824,7 @@ const SFX = (() => {
     try { live.stream && live.stream.getTracks().forEach((t) => t.stop()); } catch {}
     try { live.mon && (live.mon.pause(), (live.mon.srcObject = null)); } catch {}
     try { live.ctx && live.ctx.close(); } catch {}
-    live.stream = live.ctx = live.node = live.mon = live.bus = live.micGain = live.holdSrc = null;
+    live.stream = live.ctx = live.node = live.mon = live.bus = live.micGain = live.holdSrc = live.aiIn = live.aiOut = null;
     if (live.rec && live.rec.state === "recording") live.rec.stop();
     drawLive();
   }
@@ -1852,7 +1863,7 @@ const SFX = (() => {
       run.failed = true; aiSay("sfx-warn", "⚠ " + (e.message || e) + " Nothing is being sent: your own voice stays private."); toast(e.message || String(e), true); };
     try {
       aiSay("muted", "Starting the live voice… (silent until it's ready)");
-      const session = (await aiPost("start", { voice: live.ai.voice, quality: live.ai.quality })).session;
+      const a = live.ai, session = (await aiPost("start", { voice: a.voice, quality: a.quality, tuning: { block: a.block, steps: a.steps, cfg: a.cfg, prompt: a.prompt, gate: a.gate, hold: a.hold } })).session;
       if (!mine()) { aiPost("stop", { session }).catch(() => {}); return; }
       run.session = session;
       let s;
@@ -1891,6 +1902,7 @@ const SFX = (() => {
             for (let i = 0; i < y.length; i++) y[i] = got[i] / 32768;
             const took = +r.headers.get("X-Live-Ms") || 0;
             if (took > 5) ms += (took - ms) * 0.1;   // silent blocks don't use the model
+            gateShow(+r.headers.get("X-Live-Db"), +r.headers.get("X-Live-Thr"), r.headers.get("X-Live-Talk") === "1");
             node.port.postMessage({ pcm: y }, [y.buffer]);
             show();
           }
@@ -1910,10 +1922,160 @@ const SFX = (() => {
     return `<div class="row wrap" style="gap:8px 14px;align-items:center">
         <label class="small muted">Become <select id="sfxAiVoice"><option value="">Pick a voice…</option>${my.map((n) => `<option value="${esc(n)}">🐦 ${esc(n)}</option>`).join("")}</select></label>
         ${(voice.status || {}).samplesMissing ? `<button class="btn sm" id="sfxSamples">🎁 Add sample voices</button>` : ""}
-        <label class="small muted">Speed <select id="sfxAiQ">${Object.entries(AI_SPEED).map(([k, [n, t]]) => `<option value="${k}">${n} (${t})</option>`).join("")}</select></label>
+        <label class="small muted">Speed <select id="sfxAiQ">${Object.entries(AI_SPEED).map(([k, [n, t]]) => `<option value="${k}">${n} (${t})</option>`).join("")}${live.ai.quality === "custom" ? `<option value="custom">Custom (see fine-tuning)</option>` : ""}</select></label>
       </div>
       ${aiStateHTML()}
+      ${tuneHTML()}
       <div class="small faint">Your speech is turned straight into the other voice as you talk: your words, timing and feeling stay, and nothing is written down or re-read. Your accent mostly stays too. ${my.length ? "" : "<b>Add the sample voices, or make a voice in Mynah first.</b> "}Only use voices you have permission to use.</div>`;
+  }
+  // ---------- Mynah Live: updates (the same update as Mynah's own button) ----------
+  const upd = { info: null, busy: false, say: "", going: false };
+  function updHTML() {
+    if (!SOLO) return "";
+    if (upd.say) return `<div class="sfx-callout${upd.warn ? " warn" : ""}" role="status" style="margin-bottom:12px">${esc(upd.say)}</div>`;
+    const i = upd.info;
+    if (!i || !i.available) return "";
+    return `<div class="sfx-callout" style="margin-bottom:12px"><div>✨ <b>Mynah ${esc(i.latest)}</b> is out. You have ${esc(i.current)}.</div>
+      <div class="row wrap" style="gap:8px;align-items:center"><button class="btn sm primary" id="sfxUpdGo">⬇ Update now</button><button class="link small" id="sfxUpdNotes">What's new</button></div></div>`;
+  }
+  function updSay(text, warn) { upd.say = text; upd.warn = !!warn; drawLive(); }
+  async function updCheck(manual) {
+    if (upd.busy || upd.going) return;
+    upd.busy = true; if (manual) drawLive();
+    try {
+      const r = await fetch("/api/update/check"), j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || "Couldn't check for updates");
+      upd.info = j;
+      if (manual && !j.available) toast(`You're up to date (version ${j.current})`);
+    } catch (e) { if (manual) toast(e.message, true); }
+    upd.busy = false; drawLive();
+  }
+  const notesHTML = () => `<pre class="sfx-notes">${esc(((upd.info || {}).notes || "No notes for this version.").slice(0, 2500))}</pre>`;
+  function updNotes() { modal(`<h2>What's new in ${esc(upd.info.latest)}</h2>${notesHTML()}<div class="actions"><button class="btn" data-close>Close</button></div>`); }
+  async function updGo() {
+    const i = upd.info;
+    const yes = await new Promise((res) => modal(`<h2>Update to Mynah ${esc(i.latest)}?</h2>
+      <p>The live voice stops for a few seconds while it updates. ${live.auto ? "Then it goes live again by itself." : "Then press 🎙 Go live again."} Your voices and settings are kept.</p>
+      ${notesHTML()}
+      <div class="actions"><button class="btn" data-close>Not now</button><button class="btn primary" id="mOk">⬇ Update now</button></div>`, (close) => {
+      $("#mOk").onclick = () => { close(); res(true); };
+      $("#modalBox").querySelectorAll("[data-close]").forEach((b) => b.addEventListener("click", () => res(false)));
+    }));
+    if (!yes) return;
+    upd.going = true;
+    if (live.on) liveStop();
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    try {
+      const r = await fetch("/api/update/apply", { method: "POST", body: "{}" });
+      if (!r.ok) throw new Error("The update couldn't start");
+      let s;
+      for (;;) {
+        await wait(500);
+        s = await (await fetch("/api/update/status")).json();
+        if (s.state !== "working") break;
+        updSay("⬇ " + s.msg);
+      }
+      if (s.state === "error") throw new Error(s.msg);
+      if (s.state === "reopen") { updSay("✅ " + s.msg); return; }
+      updSay("✅ " + s.msg);
+      // wait for the new version to answer, then load its page
+      for (let n = 0; n < (s.state === "mynah" ? 600 : 120); n++) {
+        await wait(1000);
+        try { const v = await (await fetch("/api/status")).json(); if (v.version === s.version) { location.reload(); return; } } catch {}
+      }
+      updSay("It updated but didn't come back by itself. Close this window and open Mynah Live again.", true);
+    } catch (e) {
+      upd.going = false; upd.say = ""; drawLive(); toast(e.message || String(e), true);
+    }
+  }
+  // ---------- live voice: threshold and fine-tuning ----------
+  // [key, label, min, max, step, format, what it does, how it applies: "now" (worker), "mix" (in this page), "restart"]
+  const fmtMs = (v) => (v >= 1000 ? (v / 1000).toFixed(1) + " s" : Math.round(v) + " ms");
+  const TUNE = [
+    ["gate", "Threshold", -80, -10, 1, (v) => v + " dB", "Sound quieter than this is treated as silence, so room noise, keyboard clicks and breathing don't turn into mumbling. Raise it if noise gets through; lower it if your quiet words get cut.", "now"],
+    ["hold", "Release", 0, 1000, 20, fmtMs, "How long it keeps listening after you stop, so the ends of words aren't clipped.", "now"],
+    ["gain", "Mic boost", 0.5, 4, 0.1, (v) => v.toFixed(1) + "×", "Louder in: helps a quiet microphone. Too much can distort.", "mix"],
+    ["vol", "Output", 0, 2, 0.05, pc, "How loud the new voice comes out.", "mix"],
+    ["block", "Smoothness", 100, 800, 20, fmtMs, "Bigger chunks sound smoother but come later. Mynah makes them bigger by itself if your PC needs it.", "restart"],
+    ["steps", "Detail", 2, 20, 1, (v) => String(v), "More steps: cleaner sound, but more work for the graphics card.", "now"],
+    ["cfg", "Likeness", 0, 1, 0.05, pc, "How strongly it pushes toward the other voice. Too high can sound harsh.", "now"],
+    ["prompt", "Voice sample", 2, 10, 0.5, (v) => v + " s", "How much of the voice's recording it listens to. Longer can sound more like them, and is slower.", "restart"],
+  ];
+  const tuneRow = ([k, label, min, max, step, fmt, help]) => {
+    const auto = k === "gate" && live.ai.gate === "auto", v = auto ? (live.gateThr ?? -50) : live.ai[k];
+    return `<label class="sfx-sl sfx-tune" title="${esc(help)}"><span>${label}</span><input type="range" data-ai="${k}" min="${min}" max="${max}" step="${step}" value="${v}" ${auto ? "disabled" : ""}><b data-aiv="${k}">${auto ? "Auto" : fmt(+v)}</b></label>`;
+  };
+  function tuneHTML() {
+    const changed = Object.keys(AI_DEFAULT).some((k) => live.ai[k] !== AI_DEFAULT[k]);
+    return `<details class="sfx-more sfx-tunebox" id="sfxAiTune" ${live.tuneOpen ? "open" : ""}><summary class="small">🎚 Threshold and fine-tuning</summary>
+      <div class="sfx-gatebar" title="Your microphone level. The mark is the threshold: only sound past it is turned into the other voice."><div id="sfxGateLvl"></div><i id="sfxGateThr" style="left:${((live.gateThr ?? -50) + 80) / 0.8}%"></i></div>
+      <div class="small muted" id="sfxGateSay">${live.on ? "" : "Go live to see your level here."}</div>
+      <label class="row small" style="gap:6px"><input type="checkbox" id="sfxGateAuto" ${live.ai.gate === "auto" ? "checked" : ""}> Set the threshold by itself (learns how quiet your room is)</label>
+      ${TUNE.slice(0, 4).map(tuneRow).join("")}
+      <label class="row small" style="gap:6px"><input type="checkbox" id="sfxAiDenoise" ${live.ai.denoise !== false ? "checked" : ""}> Reduce background noise (fans, hum)</label>
+      <div class="sfx-sub">Sound quality</div>
+      ${TUNE.slice(4).map(tuneRow).join("")}
+      <div class="small faint">Smoothness, voice sample and noise reduction restart the voice for a second. The rest change while you talk. ${changed || live.ai.quality === "custom" ? `<button class="link small" id="sfxAiReset">Back to the defaults</button>` : ""}</div>
+    </details>`;
+  }
+  // The level meter and threshold mark, from what the live voice just heard.
+  function gateShow(db, thr, talk) {
+    if (!isFinite(db) || !el) return;
+    live.gateThr = thr;
+    const lvl = $("#sfxGateLvl", el), mark = $("#sfxGateThr", el), say = $("#sfxGateSay", el), pos = (v) => Math.max(0, Math.min(100, (v + 80) / 0.8));
+    if (lvl) { lvl.style.width = pos(db) + "%"; lvl.classList.toggle("on", talk); }
+    if (mark) mark.style.left = pos(thr) + "%";
+    if (say) say.textContent = talk ? "🗣 Hearing you" : "🤫 Quiet: nothing is sent";
+    if (live.ai.gate === "auto") {
+      const s = el.querySelector('[data-ai="gate"]'), b = el.querySelector('[data-aiv="gate"]');
+      if (s) s.value = thr; if (b) b.textContent = `Auto (${Math.round(thr)} dB)`;
+    }
+  }
+  let tuneTimer = 0;
+  function tuneApply(kind) {
+    keepLive();
+    if (!live.on || !aiOn()) return;
+    if (kind === "mix") {
+      const t = live.ctx.currentTime;
+      if (live.aiIn) live.aiIn.gain.setTargetAtTime(live.ai.gain, t, 0.03);
+      if (live.aiOut) live.aiOut.gain.setTargetAtTime(live.ai.vol, t, 0.03);
+    } else if (kind === "restart") liveRefresh();
+    else {
+      clearTimeout(tuneTimer);
+      tuneTimer = setTimeout(() => {
+        const run = live.aiRun, a = live.ai;
+        if (run && run.session) aiPost("tune", { session: run.session, tuning: { gate: a.gate, hold: a.hold, steps: a.steps, cfg: a.cfg } }).catch((e) => toast(e.message, true));
+      }, 150);
+    }
+  }
+  // The speed picker shows "Custom" once smoothness, detail or voice sample are changed by hand.
+  function aiQuality() {
+    const a = live.ai, hit = Object.entries(AI_PRESET).find(([, p]) => p.block === a.block && p.steps === a.steps && p.prompt === a.prompt);
+    a.quality = hit ? hit[0] : "custom";
+  }
+  function wireTune() {
+    const box = el && $("#sfxAiTune", el);
+    if (!box) return;
+    box.ontoggle = () => (live.tuneOpen = box.open);
+    box.querySelectorAll("[data-ai]").forEach((s) => {
+      const row = TUNE.find((r) => r[0] === s.dataset.ai), [k, , , , , fmt, , kind] = row;
+      s.oninput = () => { live.ai[k] = +s.value; $(`[data-aiv="${k}"]`, box).textContent = fmt(+s.value); if (kind === "mix") tuneApply(kind); };
+      s.onchange = () => {
+        live.ai[k] = +s.value;
+        if (["block", "steps", "prompt"].includes(k)) { aiQuality(); const q = $("#sfxAiQ", el); if (q) q.value = live.ai.quality; }
+        tuneApply(kind);
+      };
+    });
+    $("#sfxGateAuto", box).onchange = (e) => {
+      live.ai.gate = e.target.checked ? "auto" : Math.round(live.gateThr ?? -50);
+      const s = box.querySelector('[data-ai="gate"]'), b = box.querySelector('[data-aiv="gate"]');
+      s.disabled = e.target.checked; s.value = live.gateThr ?? -50;
+      b.textContent = e.target.checked ? "Auto" : s.value + " dB";
+      tuneApply("now");
+    };
+    $("#sfxAiDenoise", box).onchange = (e) => { live.ai.denoise = e.target.checked; tuneApply("restart"); };
+    const rs = $("#sfxAiReset", box);
+    if (rs) rs.onclick = () => { Object.assign(live.ai, AI_DEFAULT, AI_PRESET.balanced, { quality: "balanced" }); keepLive(); drawLive(); if (live.on && aiOn()) liveRefresh(); };
   }
   // ---------- hold music: mute the mic and play a loop to whoever's listening ----------
   let holdTune = null;
@@ -2113,6 +2275,7 @@ const SFX = (() => {
     const go = `<button class="btn ${live.on ? "danger" : "primary"}" id="sfxLiveGo">${live.on ? "■ Stop live" : "🎙 Go live"}</button>`;
     const status = !live.on ? "Not live" : live.toApp ? "● Live: apps using the fake mic hear this" : "● Live: only you hear this";
     return `<div class="sfx-live" id="sfxLive">
+      ${updHTML()}
       <div class="row wrap" style="gap:8px 12px;align-items:center">
         ${go}<b class="small ${live.on ? "sfx-ok" : "muted"}">${status}</b>
         <button class="btn sm ${live.muted ? "danger" : ""}" id="sfxMute" ${live.on ? "" : "disabled"} title="Mute your voice (pads, hold music and re-spoken lines still go out)">${live.muted ? "🔇 Unmute" : "🔇 Mute"}</button>
@@ -2142,7 +2305,8 @@ const SFX = (() => {
         <label class="row small" ${SOLO ? "hidden" : ""} style="gap:6px" title="Pads you press (and auto-play) go out through the live output too, so the call hears them"><input type="checkbox" id="sfxLivePads" ${live.sendPads ? "checked" : ""}> Pads play into the mic</label>
         <input type="file" id="sfxHoldIn" accept="audio/*,.wav,.mp3,.ogg,.m4a,.flac" hidden>
       </div></details>
-      ${SOLO ? `<details class="sfx-more" ${live.hotOpen ? "open" : ""} id="sfxHotMore"><summary class="small">⌨ Keyboard shortcuts in other apps</summary>${hotHTML()}</details>` : ""}
+      ${SOLO ? `<details class="sfx-more" ${live.hotOpen ? "open" : ""} id="sfxHotMore"><summary class="small">⌨ Keyboard shortcuts in other apps</summary>${hotHTML()}</details>
+      <div class="small faint sfx-ver">Mynah ${esc((voice.status || {}).version || "")} · <button class="link small" id="sfxUpdCheck" ${upd.busy ? "disabled" : ""}>${upd.busy ? "Checking…" : "Check for updates"}</button></div>` : ""}
     </div>`;
   }
   // The fake microphone: Mynah talks into one end of a virtual cable; other apps list its other end as a mic.
@@ -2254,7 +2418,8 @@ const SFX = (() => {
     pick("sfxLivePhones", live.monId, (v) => (live.monId = v));
     pick("sfxLiveCable", live.cableId, (v) => (live.cableId = v));
     pick("sfxAiVoice", live.ai.voice, (v) => (live.ai.voice = v));
-    pick("sfxAiQ", live.ai.quality, (v) => (live.ai.quality = v));
+    pick("sfxAiQ", live.ai.quality, (v) => { if (AI_PRESET[v]) Object.assign(live.ai, AI_PRESET[v], { quality: v }); });
+    wireTune();
     el.querySelectorAll("[data-livemode]").forEach((b) => (b.onclick = () => { live.mode = b.dataset.livemode; live.aiSay = null; keepLive(); drawLive(); liveRefresh(); }));
     // Switching who hears it stops first, so a try-out never ends up in a call by accident.
     el.querySelectorAll("[data-livedest]").forEach((b) => (b.onclick = () => { if (b.dataset.livedest === live.dest) return; if (live.on) { liveStop(); toast("Stopped. Press 🎙 Go live when you're ready"); } live.dest = b.dataset.livedest; live.test = ""; keepLive(); drawLive(); }));
@@ -2267,6 +2432,9 @@ const SFX = (() => {
         await refreshStatus(); draw(); toast(`Added ${j.added.length} sample voices`);
       } catch (err) { toast(err.message, true); e.target.disabled = false; }
     });
+    on("sfxUpdCheck", "click", () => updCheck(true));
+    on("sfxUpdGo", "click", updGo);
+    on("sfxUpdNotes", "click", updNotes);
     on("sfxAuto1", "change", (e) => { live.auto = e.target.checked; keepLive(); });
     on("sfxHotMore", "toggle", (e) => (live.hotOpen = e.target.open));
     on("sfxAiInstall", "click", async () => { try { await aiPost("install", {}); toast("The installer opened in its own window. When it says Done, come back here"); } catch (e) { toast(e.message, true); } });
@@ -2351,6 +2519,6 @@ const SFX = (() => {
   }
   if (SOLO) window.addEventListener("pagehide", () => live.on && liveStop());
   async function openLive() { live.open = true; if (!live.devices.ins.length) await listDevices(true); draw(); }
-  return { liveCapture, openLive, autoLive, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
+  return { liveCapture, openLive, autoLive, updCheck, HOST, denoise, gate, deess, loudness, layerTake, toggle, isOpen, draw, fxForItem, renderVoice, chatClip, playData, TAGS, TURBO, gameSoundsOn, parseFx, fxOptions, fxSelectValue, preview, makeTake,
     synth, RECIPES, VOICES, applyFx, voiceChange, wav, randomFx, PRESETS, jamStart, jamStop, jams, st };
 })();

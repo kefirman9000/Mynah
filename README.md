@@ -143,7 +143,9 @@ Click **🎙 Live mic** and go down the three steps:
 
 **In Google Voice:** press **🎙 Go live** and keep that window open. On voice.google.com, click the headset icon at the top right, then pick **CABLE Output** as the microphone and your **headphones** as the speakers. Discord, Zoom, OBS and games work the same way.
 
-**Just want the live voice?** Double-click **`Mynah Live.bat`**: a small app with only this page. It goes live by itself when it opens, with the voice and settings you used last. Untick **Go live by itself when this app opens** to start it yourself. It doesn't load the big speech model (only if you use a Mynah voice with 🗣 Re-spoken), and closing the window stops everything.
+**Just want the live voice?** Double-click **`Mynah Live.bat`**: a small app with only this page. It updates itself too: when there's a new version, press **Update now** at the top. It goes live by itself when it opens, with the voice and settings you used last. Untick **Go live by itself when this app opens** to start it yourself. It doesn't load the big speech model (only if you use a Mynah voice with 🗣 Re-spoken), and closing the window stops everything.
+
+**Threshold and fine-tuning** (under the voice picker): if room noise or breathing comes out as mumbling, raise the **Threshold**; if the start or end of your words gets cut, lower it or raise **Release**. **Mic boost** helps a quiet microphone.
 
 If it can't keep up, pick **⚡ Quickest** and close games or AI models that use the graphics card. Details are in `seedvc-live-log.txt`. Only use voices you have permission to use.
 
