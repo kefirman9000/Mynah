@@ -15,6 +15,8 @@ without permission, and Mynah never gives that permission.
     POST /api/live/start {"voice", "quality": "fast"|"balanced"|"best"} -> {"session"}   live voice (speech to speech)
     GET  /api/live/status?session=ID   -> {"state": "loading"|"ready"|"error"|"ended", "stage", "block", …}
     POST /api/live/audio?session=ID    body: `block` samples, 16-bit 48 kHz mono -> the same, in the new voice
+    POST /api/live/voice {"session", "voice"}   switch voice while live (quick if cued)
+    POST /api/live/cue {"session", "voices": [...]}   get voices ready for quick switching (also "cue" on start)
     POST /api/live/tune {"session", "tuning": {"gate", "hold", "steps", "cfg"}}   change while talking
     POST /api/live/stop {"session"}    POST /api/live/install   opens the one-time installer
     POST /api/load     load the speech model now (the Mynah Live app starts without it)
@@ -529,7 +531,21 @@ class VoiceServer:
         voice = self._voice(req.get("voice"))
         device = "cpu" if self.engine.prefer == "cpu" else "auto"
         return self.live.start(voice, str(req.get("quality") or ""),
-                               lambda: self.engine.voice_audio(voice, livevoice.REF_SR), device, req.get("tuning") or {})
+                               lambda: self.engine.voice_audio(voice, livevoice.REF_SR), device, req.get("tuning") or {},
+                               self._cue_list(req.get("cue")), self._ref_of)
+
+    def _ref_of(self, voice):
+        import livevoice
+        return self.engine.voice_audio(voice, livevoice.REF_SR)
+
+    def _cue_list(self, names):
+        out = []
+        for n in (names or [])[:12]:
+            try:
+                out.append(self._voice(n))
+            except LookupError:
+                pass    # deleted since: skip it
+        return out
 
     @staticmethod
     def live_install():
@@ -767,6 +783,12 @@ class VoiceServer:
                             return self._send(409, {"error": str(e), "needInstall": True})
                     if path == "/api/update/apply":
                         server.update_apply()
+                        return self._send(200, {"ok": True})
+                    if path == "/api/live/voice":
+                        server.live.switch(str(req.get("session") or ""), server._voice(req.get("voice")), server._ref_of)
+                        return self._send(200, {"ok": True})
+                    if path == "/api/live/cue":
+                        server.live.cue(str(req.get("session") or ""), server._cue_list(req.get("voices")), server._ref_of)
                         return self._send(200, {"ok": True})
                     if path == "/api/live/tune":
                         server.live.tune(str(req.get("session") or ""), req.get("tuning") or {})

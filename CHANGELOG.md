@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.18.3
+- ⚡ **Quick switch** for the live voice (Mynah Live and Live mic): a grid of up to 8 voices you pick, under **Become**. Click one to switch while you talk, without stopping. In Mynah Live, press **1–8**, or **Ctrl+Alt+1–8** from another app if keyboard shortcuts are on.
+  - The voices in the grid are got ready as soon as you go live, so switching to them takes effect within a moment (the time the voice is behind you). Other voices work too, but the first switch to one takes a little longer.
+  - Add voices with **＋ Add a voice**; take one out with its **✕**. The grid is remembered.
+- Picking another voice in **Become** while live now switches to it without restarting.
+- 🗣 While the live voice is starting, reconnecting, or if it stops, your **normal voice** goes out now instead of silence, and it hands over to the new voice by itself once that's ready. To keep the old behaviour, set **While it's starting or if it stops** to **stay silent (my real voice stays private)**. Mute still silences everything.
+
 ## 1.18.2
 - ⬇ **Updates inside Mynah Live**: it checks quietly when it opens and shows **Update now** when there's a new version, with **What's new**. The version and **Check for updates** are at the bottom. After updating, it restarts itself in the same window and goes live again. If Mynah's main window is open, Mynah asks to restart instead. If an update needs new packages, `Mynah Live.bat` installs them the next time it opens.
 - 🎚 Live voice: **Threshold and fine-tuning** (in Mynah Live and Live mic, under the voice picker):

@@ -63,19 +63,26 @@ class LiveVoice extends AudioWorkletProcessor {
 registerProcessor("aicm-live", LiveVoice);
 
 // Live voice (speech to speech): hands the microphone to the page in blocks, and plays the new voice
-// that comes back. Until something comes back it's silent: your own voice never slips through.
+// that comes back. Until something comes back it's silent, or, with {pass: true}, your own voice goes
+// through instead, and hands over to the new voice when it arrives.
 class LiveConvert extends AudioWorkletProcessor {
   constructor() {
     super();
     this.cap = 48000 * 6; this.buf = new Float32Array(this.cap); this.r = 0; this.w = 0;   // running counts
     this.block = 0; this.acc = null; this.n = 0;
     this.lead = 0.04 * sampleRate; this.wait = 0; this.playing = false; this.last = 0; this.g = 0; this.level = 0; this.frame = 0;
+    this.pass = false; this.pg = 0;   // your own voice instead of silence, and its fade
     this.port.onmessage = ({ data }) => {
       if (data.block) { this.block = data.block; this.acc = new Float32Array(this.block); this.n = 0; }
       if (data.pcm) this.take(data.pcm);
+      if (data.pass !== undefined) {
+        this.pass = data.pass;
+        if (data.pass) { this.r = this.w; this.playing = false; this.g = 0; }   // drop what's left of the new voice
+      }
     };
   }
   take(pcm) {
+    this.pass = false;   // the new voice has arrived: your own voice fades out
     for (let i = 0; i < pcm.length; i++) this.buf[(this.w + i) % this.cap] = pcm[i];
     this.w += pcm.length;
     if (!this.playing) { this.playing = true; this.wait = Math.round(this.lead); }
@@ -93,17 +100,20 @@ class LiveConvert extends AudioWorkletProcessor {
       }
     }
     for (let i = 0; i < out.length; i++) {
+      this.pg += ((this.pass ? 1 : 0) - this.pg) * 0.003;   // about 7 ms either way
+      const own = inp && this.pg > 1e-4 ? inp[i] * this.pg : 0;
       if (this.wait > 0) this.wait--;
       else if (this.playing && this.r < this.w) {
         this.g = Math.min(1, this.g + 0.004);
-        this.last = out[i] = this.buf[this.r++ % this.cap] * this.g;
+        this.last = this.buf[this.r++ % this.cap] * this.g;
+        out[i] = this.last + own;
         continue;
       } else if (this.playing) {   // ran dry: the next one waits a little longer
         this.playing = false; this.g = 0;
         this.lead = Math.min(0.2 * sampleRate, this.lead + 0.02 * sampleRate);
         this.port.postMessage({ late: true, lead: this.lead / sampleRate });
       }
-      this.last *= 0.97; out[i] = this.last;   // no click
+      this.last *= 0.97; out[i] = this.last + own;   // no click
     }
     return true;
   }

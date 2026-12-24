@@ -8,6 +8,9 @@ Protocol: a JSON line, followed by `bytes` bytes of sound (float32, mono) when i
   <- {"stage": "..."} (any number of these)   then   {"ok": true, "block": 11520, "ms": 90, "delay": 100}
   -> {"cmd": "audio", "bytes": N}  + one block at 48000 Hz
   <- {"ok": true, "bytes": N, "ms": 85}  + one block at 48000 Hz
+  -> {"cmd": "voice", "key": "...", "prompt": 5.0, "use": true, "bytes": N}  + voice at 22050 Hz (N may be 0 if
+     that key was prepared before)  prepares another voice; "use" switches to it from the next block
+  <- {"ok": true, "need": false}   ("need": true: send its recording, it wasn't prepared)
   -> {"cmd": "set", "gate": -45 | null, "hold": 240, "steps": 6, "cfg": 0.7}   any of them, while live
   <- {"ok": true}
   -> {"cmd": "quit"}
@@ -97,6 +100,7 @@ class LiveModel:
                                              num_mels=sp["n_mels"], sampling_rate=self.sr, fmin=sp.get("fmin", 0),
                                              fmax=None if fmax == "None" else 8000, center=False)
         self.key = None
+        self.voices = {}    # key -> (style, ref_mel, ref_cond), ready to switch to
         self.steps, self.cfg = 6, 0.7
 
     def content(self, x):
@@ -104,10 +108,25 @@ class LiveModel:
         x = (x - x.mean()) / self.torch.sqrt(x.var(unbiased=False) + 1e-7)
         return self.w2v((x.half() if self.half else x)[None]).last_hidden_state.float()
 
-    def set_voice(self, ref, key):
-        """ref: the new voice at self.sr."""
-        if key == self.key:
+    KEEP = 12   # voices kept ready for quick switching
+
+    def use(self, key):
+        """Switch to a voice prepared before. False if it isn't."""
+        v = self.voices.get(key)
+        if v is None:
+            return False
+        self.voices[key] = self.voices.pop(key)     # most recently used last
+        self.style, self.ref_mel, self.ref_cond = v
+        self.key = key
+        return True
+
+    def set_voice(self, ref, key, switch=True):
+        """ref: the new voice at self.sr. Prepares it (once) and, if switch, uses it."""
+        if key in self.voices:
+            if switch:
+                self.use(key)
             return
+        keep = (self.style, self.ref_mel, self.ref_cond, self.key) if self.key else None
         import torchaudio.compliance.kaldi as kaldi
         from scipy.signal import resample_poly
         torch = self.torch
@@ -125,7 +144,12 @@ class LiveModel:
                 self._full()
                 content = self.content(w16)
             self.ref_cond = self.model.length_regulator(content, ylens=n, n_quantizers=3, f0=None)[0]
+        self.voices[key] = (self.style, self.ref_mel, self.ref_cond)
+        while len(self.voices) > self.KEEP:
+            del self.voices[next(k for k in self.voices if k not in (key, keep and keep[3]))]
         self.key = key
+        if not switch and keep:
+            self.style, self.ref_mel, self.ref_cond, self.key = keep
 
     def _full(self):
         """Half precision went wrong on this card: full precision from now on (a bit slower)."""
@@ -268,6 +292,19 @@ def main():
                 out = stream.push(data).astype("<f4").tobytes()
                 send({"ok": True, "bytes": len(out), "ms": round((time.perf_counter() - t) * 1000),
                       "db": round(stream.last_db, 1), "thr": round(stream.threshold(), 1), "talk": not stream.skipped}, out)
+            elif cmd == "voice":
+                if model is None:
+                    raise RuntimeError("Live voice isn't started.")
+                secs = float(req.get("prompt", 5))
+                key, switch = f"{req.get('key')}|{secs}", bool(req.get("use", True))
+                if key in model.voices:
+                    model.set_voice(None, key, switch)
+                elif not len(data):
+                    send({"ok": True, "need": True})
+                    continue
+                else:
+                    model.set_voice(trim_ref(data, model.sr, secs), key, switch)
+                send({"ok": True, "need": False})
             elif cmd == "set":
                 tune(model, stream, req) if model is not None else None
                 send({"ok": True})

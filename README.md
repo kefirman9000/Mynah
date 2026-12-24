@@ -145,6 +145,10 @@ Click **🎙 Live mic** and go down the three steps:
 
 **Just want the live voice?** Double-click **`Mynah Live.bat`**: a small app with only this page. It updates itself too: when there's a new version, press **Update now** at the top. It goes live by itself when it opens, with the voice and settings you used last. Untick **Go live by itself when this app opens** to start it yourself. It doesn't load the big speech model (only if you use a Mynah voice with 🗣 Re-spoken), and closing the window stops everything.
 
+**Quick switch**: add up to 8 voices to the grid under **Become**, then click one, or press 1–8 in Mynah Live, to change voice while you talk. They're got ready when you go live, so switching is quick.
+
+While the new voice is starting, or if it stops, your normal voice goes out instead. Set **While it's starting or if it stops** to **stay silent** if you'd rather nothing goes out then.
+
 **Threshold and fine-tuning** (under the voice picker): if room noise or breathing comes out as mumbling, raise the **Threshold**; if the start or end of your words gets cut, lower it or raise **Release**. **Mic boost** helps a quiet microphone.
 
 If it can't keep up, pick **⚡ Quickest** and close games or AI models that use the graphics card. Details are in `seedvc-live-log.txt`. Only use voices you have permission to use.
